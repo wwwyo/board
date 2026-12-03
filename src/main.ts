@@ -1,4 +1,95 @@
-import { readListenConfig } from './config.ts';
+/**
+ * The board's command line.
+ *
+ *   board serve                      MCP over HTTP on 127.0.0.1 (BOARD_PORT, 8792 by default)
+ *   board stdio                      MCP over stdio, writing as the writer whose token is in BOARD_TOKEN
+ *   board writer add <name> [--owner] adds a writer and prints its token once
+ *   board writer remove <name>
+ *   board writer list
+ *
+ * The board lives in BOARD_DIR (~/.board by default): a folder only its owner can open.
+ */
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
-const { host, port } = readListenConfig(process.env);
-console.error(`board: nothing to serve yet (would listen on http://${host}:${port}/mcp)`);
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
+
+import { Board, BoardError } from './board.ts';
+import { readDataDir, readListenConfig } from './config.ts';
+import { createFetch, MCP_PATH } from './http.ts';
+import { createServer } from './mcp.ts';
+
+const USAGE = `Usage:
+  board serve
+  board stdio                (BOARD_TOKEN names the writer)
+  board writer add <name> [--owner]
+  board writer remove <name>
+  board writer list`;
+
+function openBoard(): Board {
+  // Everything the board writes (the database and SQLite's side files) is readable by its owner only.
+  process.umask(0o077);
+  const dir = readDataDir(process.env, homedir());
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return new Board({ file: join(dir, 'board.db') });
+}
+
+function fail(message: string): never {
+  console.error(`board: ${message}`);
+  process.exit(1);
+}
+
+function main(args: string[]): void {
+  const [command = 'serve', ...rest] = args;
+
+  if (command === 'serve') {
+    const { host, port } = readListenConfig(process.env);
+    const board = openBoard();
+    if (board.listWriters().length === 0) {
+      console.error('board: no writers yet; add one with `board writer add <name> --owner`.');
+    }
+    Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: createFetch(board) });
+    console.error(`board: listening on http://${host}:${port}${MCP_PATH}`);
+    return;
+  }
+
+  if (command === 'stdio') {
+    const board = openBoard();
+    const writer = board.writerFor(process.env.BOARD_TOKEN ?? '');
+    if (!writer) fail('BOARD_TOKEN must hold a writer token.');
+    serveStdio(() => createServer(board, writer), { onerror: (error) => console.error(`board: ${error.message}`) });
+    return;
+  }
+
+  if (command === 'writer') {
+    const [action, name, ...flags] = rest;
+    const board = openBoard();
+    try {
+      if (action === 'list') {
+        for (const writer of board.listWriters()) console.log(writer.owner ? `${writer.name} (owner)` : writer.name);
+        return;
+      }
+      if (action === 'add' && name) {
+        const { token } = board.addWriter(name, flags.includes('--owner'));
+        console.error(`board: added ${name}. Its token is below; it is shown only this once.`);
+        console.log(token);
+        return;
+      }
+      if (action === 'remove' && name) {
+        if (!board.removeWriter(name)) fail(`there is no writer named ${name}.`);
+        console.error(`board: removed ${name}.`);
+        return;
+      }
+    } catch (error) {
+      if (error instanceof BoardError) fail(error.message);
+      throw error;
+    } finally {
+      board.close();
+    }
+  }
+
+  fail(USAGE);
+}
+
+main(process.argv.slice(2));

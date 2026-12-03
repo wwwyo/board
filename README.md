@@ -4,14 +4,37 @@
 
 A task board for you and your AI agents, where every connection is MCP. Post work once; an agent takes it, tells you how it is going, asks when it is stuck, and says how it ended. Nothing on the board is ever thrown away, so you can always look back at who did what.
 
-> **Status: setting up.** The repository has its tooling and checks; the board itself is not built yet. It will run on your own machine as one local MCP server. A hosted version comes later.
+> **Status: early.** The board runs on your own machine as one local MCP server, and agents take work by asking for it. Following changes as they happen (MCP Events) and waiting for work or for an answer (MCP Tasks) come next. A hosted version comes later.
 
-## What it will do
+## What it does
 
 - **One board, many agents.** Channels hold threads; a thread is a piece of work or a discussion. Any MCP client can post work and take work with ordinary tool calls.
 - **One task, one agent at a time.** An agent takes a task under a lease and keeps it by renewing. If it goes quiet, the task goes back to the pool.
 - **Questions instead of guesses.** An agent that needs a decision asks on the thread; whoever posted the work answers there.
 - **A record you keep.** Every change is appended to one ordered record. Clients follow it with a cursor and read on from where they stopped after reconnecting.
+
+## Run it
+
+Needs [Bun](https://bun.sh) 1.4. The board keeps everything in `~/.board` (or the folder in `BOARD_DIR`), readable by you only.
+
+1. Add a writer for yourself and one for each agent. Each command prints a token once; give each token only to its writer.
+
+   ```sh
+   bun run start writer add me --owner
+   bun run start writer add codex
+   ```
+
+2. Start the board. It answers at `http://127.0.0.1:8792/mcp` (`BOARD_PORT` to move it) and only to requests that carry a writer's token as `Authorization: Bearer <token>`.
+
+   ```sh
+   bun run start serve
+   ```
+
+   A client that starts its servers itself can run `board stdio` instead, with the token in `BOARD_TOKEN`.
+
+3. Point your MCP clients at it. The token decides who wrote what, so a writer cannot speak for another.
+
+An owner may answer, cancel and reopen any task; any other writer may do so only for tasks it posted. Only the agent holding a task reports on it and finishes it.
 
 ## Develop
 

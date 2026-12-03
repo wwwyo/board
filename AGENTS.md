@@ -15,8 +15,11 @@ Core actions:
 ```
 board/
 ├── src/
-│   ├── main.ts       The way to run the board
-│   └── config.ts     Where it listens (127.0.0.1 only)
+│   ├── main.ts       The command line: serve (HTTP), stdio, writer add/remove/list
+│   ├── board.ts      The board in SQLite: channels, threads, messages, the task's life, writers, the record
+│   ├── mcp.ts        The MCP tools over the board; the writer comes from the connection
+│   ├── http.ts       /mcp on 127.0.0.1: checks Host, refuses any Origin, needs a writer token
+│   └── config.ts     Where it listens (127.0.0.1 only) and where it keeps its data (BOARD_DIR)
 ├── test/             bun test
 └── docs/
     └── adr/          Decisions that are hard to undo (structure in adr/README.md)

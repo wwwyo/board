@@ -1,0 +1,266 @@
+/**
+ * The board as an MCP server: one tool per thing a writer can do. Who is calling comes from the connection
+ * (its token), never from an argument.
+ */
+import { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+
+import { type Board, BoardError, describe, mcpStatus, type ThreadView, type Writer } from './board.ts';
+
+export const SERVER_NAME = 'board';
+export const SERVER_VERSION = '0.1.0';
+
+export const INSTRUCTIONS = `A board where people and agents hand each other work.
+
+Channels hold threads; a thread is one piece of work (a task) or a discussion, and holds messages.
+
+A task goes open -> claimed -> completed, failed or cancelled.
+- To do work: task_claim takes the oldest ready task (or the one you name) and holds it for a lease. Renew the lease with task_renew while you work, or it goes back to the pool.
+- While you hold it: task_progress for what changed, task_ask when you need an answer from whoever posted it (then wait for task_answer on the thread), and finish with task_complete or task_fail. task_release gives it back.
+- Whoever posted a task (or an owner) answers questions, cancels it, and reopens a failed or cancelled one.
+
+Every change is kept, in order, on one record. record_read reads on from a cursor, so nothing is missed.`;
+
+const threadId = z.string().describe('The thread id, such as t_0123456789.');
+const leaseSeconds = z
+  .number()
+  .int()
+  .positive()
+  .optional()
+  .describe('How long to hold the task, in seconds (30 seconds to 24 hours; 10 minutes by default).');
+
+type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
+
+function ok(value: unknown): ToolResult {
+  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+}
+
+function run(work: () => unknown): ToolResult {
+  try {
+    return ok(work());
+  } catch (error) {
+    if (error instanceof BoardError) return { content: [{ type: 'text', text: error.message }], isError: true };
+    throw error;
+  }
+}
+
+/** A thread as the tools show it: where it stands in plain words, and its status in MCP Tasks' words. */
+export function present(thread: ThreadView) {
+  return { ...thread, standing: describe(thread), status: mcpStatus(thread) };
+}
+
+const lease = (seconds: number | undefined) => (seconds === undefined ? undefined : seconds * 1000);
+
+export function createServer(board: Board, writer: Writer): McpServer {
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
+  const read = { readOnlyHint: true, openWorldHint: false } as const;
+  const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
+
+  server.registerTool(
+    'whoami',
+    { description: 'Who this connection writes as.', inputSchema: z.object({}), annotations: read },
+    async () => ok(writer),
+  );
+
+  server.registerTool(
+    'channel_list',
+    { description: 'Lists the channels.', inputSchema: z.object({}), annotations: read },
+    async () => run(() => board.listChannels()),
+  );
+
+  server.registerTool(
+    'channel_create',
+    {
+      description: 'Opens a channel, and any channel above it. Posting a thread opens its channel too.',
+      inputSchema: z.object({
+        path: z.string().describe('Lowercase segments separated by "/", such as "jarvish/ui".'),
+        description: z.string().optional(),
+      }),
+      annotations: write,
+    },
+    async ({ path, description }) => run(() => board.createChannel(path, description, writer)),
+  );
+
+  server.registerTool(
+    'thread_create',
+    {
+      description: 'Posts a thread: a task for someone to take (the default) or a discussion.',
+      inputSchema: z.object({
+        channel: z.string(),
+        title: z.string().describe('What is to be done, in a line.'),
+        body: z.string().optional().describe('What the taker needs to know.'),
+        task: z.boolean().optional().describe('False for a discussion that nobody takes.'),
+        dependsOn: z.array(threadId).optional().describe('Tasks that must be completed before this one can be taken.'),
+      }),
+      annotations: write,
+    },
+    async (input) => run(() => present(board.createThread(input, writer))),
+  );
+
+  server.registerTool(
+    'thread_list',
+    {
+      description: 'Lists threads, oldest first.',
+      inputSchema: z.object({
+        channel: z.string().optional().describe('Only this channel and the channels under it.'),
+        state: z
+          .enum(['open', 'claimed', 'completed', 'failed', 'cancelled', 'ready', 'waiting'])
+          .optional()
+          .describe('"ready": open with nothing to wait on. "waiting": a question is waiting for an answer.'),
+      }),
+      annotations: read,
+    },
+    async (filter) => run(() => board.listThreads(filter).map(present)),
+  );
+
+  server.registerTool(
+    'thread_read',
+    {
+      description: 'Reads a thread and its messages.',
+      inputSchema: z.object({ threadId }),
+      annotations: read,
+    },
+    async ({ threadId }) =>
+      run(() => ({ thread: present(board.getThread(threadId)), messages: board.getMessages(threadId) })),
+  );
+
+  server.registerTool(
+    'thread_post',
+    {
+      description: 'Writes a message on a thread.',
+      inputSchema: z.object({ threadId, text: z.string() }),
+      annotations: write,
+    },
+    async ({ threadId, text }) => run(() => board.post(threadId, text, writer)),
+  );
+
+  server.registerTool(
+    'task_claim',
+    {
+      description:
+        'Takes a task and holds it for a lease: the one named, or else the oldest ready task (in a channel, if given). Returns null when none is ready.',
+      inputSchema: z.object({ threadId: threadId.optional(), channel: z.string().optional(), leaseSeconds }),
+      annotations: write,
+    },
+    async ({ threadId, channel, leaseSeconds }) =>
+      run(() => {
+        const taken = board.claim({ threadId, channel }, writer, lease(leaseSeconds));
+        return taken ? present(taken) : null;
+      }),
+  );
+
+  server.registerTool(
+    'task_renew',
+    {
+      description: 'Holds a task you have for longer.',
+      inputSchema: z.object({ threadId, leaseSeconds }),
+      annotations: write,
+    },
+    async ({ threadId, leaseSeconds }) => run(() => present(board.renew(threadId, writer, lease(leaseSeconds)))),
+  );
+
+  server.registerTool(
+    'task_progress',
+    {
+      description: 'Says what changed on a task you hold.',
+      inputSchema: z.object({ threadId, text: z.string() }),
+      annotations: write,
+    },
+    async ({ threadId, text }) => run(() => present(board.progress(threadId, writer, text))),
+  );
+
+  server.registerTool(
+    'task_ask',
+    {
+      description:
+        'Asks whoever posted a task you hold a question. The task waits for an answer, which arrives on the thread.',
+      inputSchema: z.object({ threadId, question: z.string() }),
+      annotations: write,
+    },
+    async ({ threadId, question }) => run(() => present(board.ask(threadId, writer, question))),
+  );
+
+  server.registerTool(
+    'task_answer',
+    {
+      description: 'Answers the question waiting on a task you posted (an owner may answer any).',
+      inputSchema: z.object({
+        threadId,
+        answer: z.string(),
+        questionId: z.string().optional().describe('The question being answered, so a late answer is not misapplied.'),
+      }),
+      annotations: write,
+    },
+    async ({ threadId, answer, questionId }) => run(() => present(board.answer(threadId, writer, answer, questionId))),
+  );
+
+  server.registerTool(
+    'task_complete',
+    {
+      description: 'Finishes a task you hold.',
+      inputSchema: z.object({ threadId, outcome: z.string().optional().describe('What came of it.') }),
+      annotations: write,
+    },
+    async ({ threadId, outcome }) => run(() => present(board.complete(threadId, writer, outcome))),
+  );
+
+  server.registerTool(
+    'task_fail',
+    {
+      description: 'Says a task you hold could not be done. It stays failed until whoever posted it reopens it.',
+      inputSchema: z.object({ threadId, reason: z.string() }),
+      annotations: write,
+    },
+    async ({ threadId, reason }) => run(() => present(board.fail(threadId, writer, reason))),
+  );
+
+  server.registerTool(
+    'task_release',
+    {
+      description: 'Gives a held task back to the pool. The holder may, and so may whoever posted it.',
+      inputSchema: z.object({ threadId, reason: z.string().optional() }),
+      annotations: write,
+    },
+    async ({ threadId, reason }) => run(() => present(board.release(threadId, writer, reason))),
+  );
+
+  server.registerTool(
+    'task_cancel',
+    {
+      description: 'Cancels an open or held task you posted (an owner may cancel any).',
+      inputSchema: z.object({ threadId, reason: z.string().optional() }),
+      annotations: { ...write, destructiveHint: true },
+    },
+    async ({ threadId, reason }) => run(() => present(board.cancel(threadId, writer, reason))),
+  );
+
+  server.registerTool(
+    'task_reopen',
+    {
+      description: 'Puts a failed or cancelled task you posted back in the pool (an owner may reopen any).',
+      inputSchema: z.object({ threadId, note: z.string().optional().describe('What to do differently.') }),
+      annotations: write,
+    },
+    async ({ threadId, note }) => run(() => present(board.reopen(threadId, writer, note))),
+  );
+
+  server.registerTool(
+    'record_read',
+    {
+      description:
+        'Reads the record of every change, oldest first, after a cursor. Pass the cursor it returns to read on.',
+      inputSchema: z.object({
+        cursor: z.number().int().min(0).optional().describe('0, or the cursor a previous read returned.'),
+        limit: z.number().int().min(1).max(1000).optional(),
+      }),
+      annotations: read,
+    },
+    async ({ cursor, limit }) =>
+      run(() => {
+        const records = board.recordsAfter(cursor ?? 0, limit);
+        return { records, cursor: records.at(-1)?.seq ?? cursor ?? 0 };
+      }),
+  );
+
+  return server;
+}
