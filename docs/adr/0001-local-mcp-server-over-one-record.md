@@ -11,7 +11,7 @@ The board is where a person and their agents hand out work, and its record is th
 - Every change is appended to one ordered record in SQLite, and nothing is deleted or trimmed. A cursor is a position in that record.
 - A thread is the unit of work. An MCP task is only a handle on one wait (an agent waiting for work, a poster following a task), and may expire.
 - Each writer connects with its own token, and the board records the name tied to the token, not a name the caller gives.
-- Only the agent holding a task moves it forward: progress, questions, renewing, finishing, failing and giving it back. Whoever posted it answers questions, cancels and reopens. A failed task stays failed until reopened.
+- Only the agent holding a task moves it forward: progress (which also restarts the lease), questions, finishing, failing and giving it back. Whoever posted it answers questions, cancels and reopens. A failed task stays failed until reopened.
 - Agents pull work first (`task_claim` with a wait). The board calling agents that expose a `run` tool comes later.
 
 ## Consequences

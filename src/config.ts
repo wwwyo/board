@@ -17,3 +17,10 @@ export function readListenConfig(env: Record<string, string | undefined>): Liste
     throw new Error(`BOARD_PORT must be a port number, not ${raw}.`);
   return { host, port };
 }
+
+/** The folder that holds the board: BOARD_DIR, or ~/.board. */
+export function readDataDir(env: Record<string, string | undefined>, home: string): string {
+  const dir = env.BOARD_DIR;
+  if (dir !== undefined && dir !== '') return dir;
+  return `${home}/.board`;
+}
