@@ -1,6 +1,6 @@
 /**
  * The board as an MCP server: one tool per thing a writer can do. Who is calling comes from the connection
- * (its token), never from an argument.
+ * (its token), never from an argument, and is looked up again on every call, so a removed writer stops at once.
  */
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
@@ -53,7 +53,15 @@ export function present(thread: ThreadView) {
 
 const lease = (seconds: number | undefined) => (seconds === undefined ? undefined : seconds * 1000);
 
-export function createServer(board: Board, writer: Writer): McpServer {
+/** Who a connection writes as, looked up afresh; undefined once the writer is removed. */
+export type WriterLookup = () => Writer | undefined;
+
+export function createServer(board: Board, lookup: WriterLookup): McpServer {
+  const me = (): Writer => {
+    const writer = lookup();
+    if (!writer) throw new BoardError('forbidden', "This connection's writer has been removed from the board.");
+    return writer;
+  };
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
   const read = { readOnlyHint: true, openWorldHint: false } as const;
   const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
@@ -61,7 +69,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
   server.registerTool(
     'whoami',
     { description: 'Who this connection writes as.', inputSchema: z.object({}), annotations: read },
-    async () => ok(writer),
+    async () => run(me),
   );
 
   server.registerTool(
@@ -80,7 +88,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       }),
       annotations: write,
     },
-    async ({ name, description }) => run(() => board.createChannel(name, description, writer)),
+    async ({ name, description }) => run(() => board.createChannel(name, description, me())),
   );
 
   server.registerTool(
@@ -96,7 +104,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       }),
       annotations: write,
     },
-    async (input) => run(() => present(board.createThread(input, writer))),
+    async (input) => run(() => present(board.createThread(input, me()))),
   );
 
   server.registerTool(
@@ -133,7 +141,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       inputSchema: z.object({ threadId, text: z.string() }),
       annotations: write,
     },
-    async ({ threadId, text }) => run(() => board.post(threadId, text, writer)),
+    async ({ threadId, text }) => run(() => board.post(threadId, text, me())),
   );
 
   server.registerTool(
@@ -146,7 +154,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
     },
     async ({ threadId, channel, leaseSeconds }) =>
       run(() => {
-        const taken = board.claim({ threadId, channel }, writer, lease(leaseSeconds));
+        const taken = board.claim({ threadId, channel }, me(), lease(leaseSeconds));
         return taken ? present(taken) : null;
       }),
   );
@@ -159,7 +167,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       annotations: write,
     },
     async ({ threadId, text, leaseSeconds }) =>
-      run(() => present(board.progress(threadId, writer, text, lease(leaseSeconds)))),
+      run(() => present(board.progress(threadId, me(), text, lease(leaseSeconds)))),
   );
 
   server.registerTool(
@@ -170,7 +178,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       inputSchema: z.object({ threadId, question: z.string() }),
       annotations: write,
     },
-    async ({ threadId, question }) => run(() => present(board.ask(threadId, writer, question))),
+    async ({ threadId, question }) => run(() => present(board.ask(threadId, me(), question))),
   );
 
   server.registerTool(
@@ -184,7 +192,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       }),
       annotations: write,
     },
-    async ({ threadId, answer, questionId }) => run(() => present(board.answer(threadId, writer, answer, questionId))),
+    async ({ threadId, answer, questionId }) => run(() => present(board.answer(threadId, me(), answer, questionId))),
   );
 
   server.registerTool(
@@ -194,7 +202,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       inputSchema: z.object({ threadId, outcome: z.string().optional().describe('What came of it.') }),
       annotations: write,
     },
-    async ({ threadId, outcome }) => run(() => present(board.complete(threadId, writer, outcome))),
+    async ({ threadId, outcome }) => run(() => present(board.complete(threadId, me(), outcome))),
   );
 
   server.registerTool(
@@ -204,17 +212,17 @@ export function createServer(board: Board, writer: Writer): McpServer {
       inputSchema: z.object({ threadId, reason: z.string() }),
       annotations: write,
     },
-    async ({ threadId, reason }) => run(() => present(board.fail(threadId, writer, reason))),
+    async ({ threadId, reason }) => run(() => present(board.fail(threadId, me(), reason))),
   );
 
   server.registerTool(
     'task_release',
     {
-      description: 'Gives a held task back to the pool. The holder may, and so may whoever posted it.',
+      description: 'Gives a task you hold back to the pool.',
       inputSchema: z.object({ threadId, reason: z.string().optional() }),
       annotations: write,
     },
-    async ({ threadId, reason }) => run(() => present(board.release(threadId, writer, reason))),
+    async ({ threadId, reason }) => run(() => present(board.release(threadId, me(), reason))),
   );
 
   server.registerTool(
@@ -224,7 +232,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       inputSchema: z.object({ threadId, reason: z.string().optional() }),
       annotations: { ...write, destructiveHint: true },
     },
-    async ({ threadId, reason }) => run(() => present(board.cancel(threadId, writer, reason))),
+    async ({ threadId, reason }) => run(() => present(board.cancel(threadId, me(), reason))),
   );
 
   server.registerTool(
@@ -234,7 +242,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
       inputSchema: z.object({ threadId, note: z.string().optional().describe('What to do differently.') }),
       annotations: write,
     },
-    async ({ threadId, note }) => run(() => present(board.reopen(threadId, writer, note))),
+    async ({ threadId, note }) => run(() => present(board.reopen(threadId, me(), note))),
   );
 
   server.registerTool(

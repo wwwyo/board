@@ -30,7 +30,7 @@ Needs [Bun](https://bun.sh) 1.4. The board keeps everything in `~/.board` (or th
    bun run start serve
    ```
 
-   A client that starts its servers itself can run `board stdio` instead, with the token in `BOARD_TOKEN`.
+   A client that starts its servers itself can run `bun run start stdio` from this folder instead, with the token in `BOARD_TOKEN`.
 
 3. Point your MCP clients at it. The token decides who wrote what, so a writer cannot speak for another.
 

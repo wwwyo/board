@@ -23,6 +23,8 @@ export const RECORD_TYPES = [
   'task.released',
   'task.cancelled',
   'task.reopened',
+  'writer.added',
+  'writer.removed',
 ] as const;
 export type RecordType = (typeof RECORD_TYPES)[number];
 
@@ -81,7 +83,8 @@ export interface BoardRecord {
   type: RecordType;
   at: string;
   actor: string;
-  channel: string;
+  /** Null for a change to the board itself, such as a writer added. */
+  channel: string | null;
   threadId: string | null;
   summary: string;
 }
@@ -161,7 +164,7 @@ CREATE TABLE IF NOT EXISTS records (
   type TEXT NOT NULL,
   at TEXT NOT NULL,
   actor TEXT NOT NULL,
-  channel TEXT NOT NULL,
+  channel TEXT,
   thread_id TEXT,
   summary TEXT NOT NULL
 );
@@ -225,21 +228,29 @@ export class Board {
     }
     if (name === BOARD_ACTOR) throw new BoardError('invalid', `"${BOARD_ACTOR}" is the board's own name.`);
     const token = `bt_${randomBytes(32).toString('base64url')}`;
-    try {
-      this.#db
-        .query('INSERT INTO writers (name, token_hash, owner, created_at) VALUES (?, ?, ?, ?)')
-        .run(name, hashToken(token), owner ? 1 : 0, this.#stamp());
-    } catch (error) {
-      if (String(error).includes('UNIQUE'))
-        throw new BoardError('conflict', `There is already a writer named ${name}.`);
-      throw error;
-    }
+    this.#tx(() => {
+      try {
+        this.#db
+          .query('INSERT INTO writers (name, token_hash, owner, created_at) VALUES (?, ?, ?, ?)')
+          .run(name, hashToken(token), owner ? 1 : 0, this.#stamp());
+      } catch (error) {
+        if (String(error).includes('UNIQUE'))
+          throw new BoardError('conflict', `There is already a writer named ${name}.`);
+        throw error;
+      }
+      // The record keeps the name and whether it is an owner, never the token or its hash.
+      this.#record('writer.added', BOARD_ACTOR, null, null, `${name} can write${owner ? ', as an owner' : ''}`);
+    });
     return { writer: { name, owner }, token };
   }
 
   /** Removes a writer, so its token stops working. What it wrote stays on the record. */
   removeWriter(name: string): boolean {
-    return this.#db.query('DELETE FROM writers WHERE name = ?').run(name).changes > 0;
+    return this.#tx(() => {
+      const removed = this.#db.query('DELETE FROM writers WHERE name = ?').run(name).changes > 0;
+      if (removed) this.#record('writer.removed', BOARD_ACTOR, null, null, `${name} can no longer write`);
+      return removed;
+    });
   }
 
   listWriters(): Writer[] {
@@ -322,7 +333,7 @@ export class Board {
           type: RecordType;
           at: string;
           actor: string;
-          channel: string;
+          channel: string | null;
           thread_id: string | null;
           summary: string;
         },
@@ -513,13 +524,15 @@ export class Board {
     });
   }
 
-  /** Gives a held task back to the pool. The holder may, and so may whoever directs the task. */
+  /** Gives a held task back to the pool. Only its holder may; a holder that goes quiet loses it with the lease. */
   release(threadId: string, actor: Writer, reason?: string): ThreadView {
     return this.#tx(() => {
       const row = this.#row(threadId);
       const task = this.#task(row);
       if (task.state !== 'claimed') throw new BoardError('conflict', `${row.id} is not held by anyone.`);
-      if (task.claimedBy !== actor.name) this.#mayDirect(row, actor, 'release');
+      if (task.claimedBy !== actor.name) {
+        throw new BoardError('forbidden', `Only ${task.claimedBy}, who holds ${row.id}, can give it back.`);
+      }
       const why = reason?.trim() || `given back by ${actor.name}`;
       this.#reopen(row, actor.name, `${task.claimedBy} no longer holds it: ${why}`);
       this.#record(
@@ -589,7 +602,8 @@ export class Board {
     this.#tx(() => {
       for (const row of expired) {
         const fresh = this.#row(row.id);
-        if (fresh.state !== 'claimed' || (fresh.lease_expires_at ?? '') > at) continue;
+        // A null lease means a question is waiting: an ask may have landed since the tasks were picked.
+        if (fresh.state !== 'claimed' || fresh.lease_expires_at === null || fresh.lease_expires_at > at) continue;
         this.#reopen(fresh, BOARD_ACTOR, `${fresh.claimed_by}'s lease ran out`);
         this.#record(
           'task.released',
@@ -736,7 +750,7 @@ export class Board {
     return message;
   }
 
-  #record(type: RecordType, actor: string, channel: string, threadId: string | null, summary: string): void {
+  #record(type: RecordType, actor: string, channel: string | null, threadId: string | null, summary: string): void {
     this.#db
       .query('INSERT INTO records (type, at, actor, channel, thread_id, summary) VALUES (?, ?, ?, ?, ?, ?)')
       .run(type, this.#stamp(), actor, channel, threadId, summary);

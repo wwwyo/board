@@ -19,9 +19,9 @@ function refuse(status: number, message: string, headers: Record<string, string>
 
 export function createFetch(board: Board): (request: Request) => Promise<Response> {
   const handler = createMcpHandler(({ authInfo }) => {
-    const writer = authInfo ? board.writerFor(authInfo.token) : undefined;
-    if (!writer) throw new Error('A request reached the MCP handler without a writer.');
-    return createServer(board, writer);
+    const token = authInfo?.token;
+    if (!token) throw new Error('A request reached the MCP handler without a writer.');
+    return createServer(board, () => board.writerFor(token));
   });
 
   return async (request) => {

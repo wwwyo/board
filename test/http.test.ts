@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 
+import { createMcpHandler } from '@modelcontextprotocol/server';
+
 import { Board } from '../src/board.ts';
 import { createFetch } from '../src/http.ts';
+import { createServer } from '../src/mcp.ts';
 
 function setup() {
   const board = new Board({ file: ':memory:' });
@@ -96,5 +99,19 @@ describe('the HTTP endpoint', () => {
     );
     expect(answer.isError).toBe(true);
     expect(answer.content[0]?.text).toContain('t_missing');
+  });
+});
+
+describe('a long-lived connection', () => {
+  test('stops writing once its writer is removed', async () => {
+    const { board, agent } = setup();
+    const handler = createMcpHandler(() => createServer(board, () => board.writerFor(agent)));
+    const call = async () =>
+      result(await handler.fetch(request(callTool('thread_create', { channel: 'jarvish', title: 'Hi' }))));
+    expect((await call()).isError).toBeUndefined();
+    board.removeWriter('codex');
+    const refused = await call();
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]?.text).toContain('removed');
   });
 });

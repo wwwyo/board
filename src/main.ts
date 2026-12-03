@@ -9,7 +9,7 @@
  *
  * The board lives in BOARD_DIR (~/.board by default): a folder only its owner can open.
  */
-import { mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,11 +28,15 @@ const USAGE = `Usage:
   board writer list`;
 
 function openBoard(): Board {
-  // Everything the board writes (the database and SQLite's side files) is readable by its owner only.
+  // Everything the board writes (the database and SQLite's side files) is readable by its owner only: new files
+  // through the umask, and files that were already there (copied or restored, say) are narrowed before use.
   process.umask(0o077);
   const dir = readDataDir(process.env, homedir());
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return new Board({ file: join(dir, 'board.db') });
+  chmodSync(dir, 0o700);
+  const file = join(dir, 'board.db');
+  for (const path of [file, `${file}-wal`, `${file}-shm`]) if (existsSync(path)) chmodSync(path, 0o600);
+  return new Board({ file });
 }
 
 function fail(message: string): never {
@@ -56,9 +60,11 @@ function main(args: string[]): void {
 
   if (command === 'stdio') {
     const board = openBoard();
-    const writer = board.writerFor(process.env.BOARD_TOKEN ?? '');
-    if (!writer) fail('BOARD_TOKEN must hold a writer token.');
-    serveStdio(() => createServer(board, writer), { onerror: (error) => console.error(`board: ${error.message}`) });
+    const token = process.env.BOARD_TOKEN ?? '';
+    if (!board.writerFor(token)) fail('BOARD_TOKEN must hold a writer token.');
+    serveStdio(() => createServer(board, () => board.writerFor(token)), {
+      onerror: (error) => console.error(`board: ${error.message}`),
+    });
     return;
   }
 

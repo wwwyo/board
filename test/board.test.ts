@@ -190,11 +190,13 @@ describe('leases', () => {
     expect(board.getThread(id).task?.state).toBe('open');
   });
 
-  test('the holder or the poster can release it', () => {
+  test('only the holder gives it back', () => {
     const { board } = setup();
     const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, claude);
     board.claim({ threadId: id }, codex);
-    expect(board.release(id, claude, 'Taking it back').task?.state).toBe('open');
+    expect(code(() => board.release(id, claude, 'Taking it back'))).toBe('forbidden');
+    expect(code(() => board.release(id, jarvis, 'Taking it back'))).toBe('forbidden');
+    expect(board.release(id, codex, 'Not mine to do').task?.state).toBe('open');
   });
 });
 
@@ -237,5 +239,15 @@ describe('writers', () => {
     expect(code(() => board.addWriter('board'))).toBe('invalid');
     expect(board.removeWriter('codex')).toBe(true);
     expect(board.writerFor(token)).toBeUndefined();
+  });
+
+  test('adding and removing a writer is on the record, without its token', () => {
+    const { board } = setup();
+    const { token } = board.addWriter('codex', true);
+    board.removeWriter('codex');
+    const records = board.recordsAfter(0);
+    expect(records.map((record) => record.type)).toEqual(['writer.added', 'writer.removed']);
+    expect(records[0]?.channel).toBeNull();
+    expect(JSON.stringify(records)).not.toContain(token);
   });
 });
