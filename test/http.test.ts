@@ -115,3 +115,28 @@ describe('a long-lived connection', () => {
     expect(refused.content[0]?.text).toContain('removed');
   });
 });
+
+const readResource = (uri: string) => ({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri } });
+
+describe('resources', () => {
+  test('an inbox opens to its writer and to owners only', async () => {
+    const { board, fetch, owner, agent } = setup();
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, { name: 'jarvis', owner: true });
+    board.claim({ threadId: id }, { name: 'codex', owner: false });
+    board.ask(id, { name: 'codex', owner: false }, 'Which?');
+
+    const read = async (uri: string, token: string) => {
+      const text = await (await fetch(request(readResource(uri), { authorization: `Bearer ${token}` }))).text();
+      const json = text.startsWith('{')
+        ? text
+        : (text.split('\n').find((line) => line.startsWith('data: ')) ?? '').slice(6);
+      return JSON.parse(json);
+    };
+    const mine = await read('board://inbox/jarvis', owner);
+    expect(JSON.parse(mine.result.contents[0].text).records.map((record: { type: string }) => record.type)).toEqual([
+      'task.question',
+    ]);
+    expect((await read('board://inbox/jarvis', agent)).error).toBeDefined();
+    expect((await read('board://inbox/codex', owner)).result).toBeDefined();
+  });
+});

@@ -23,6 +23,7 @@ export const RECORD_TYPES = [
   'task.released',
   'task.cancelled',
   'task.reopened',
+  'task.ping',
   'writer.added',
   'writer.removed',
 ] as const;
@@ -87,6 +88,16 @@ export interface BoardRecord {
   channel: string | null;
   threadId: string | null;
   summary: string;
+  /** The writers this change is for: whoever is mentioned, asked, answered, pinged or told their task ended. */
+  for: string[];
+}
+
+/** What to read from the record: a channel, a thread, some types, or only what is for one writer. */
+export interface RecordFilter {
+  for?: string;
+  channel?: string;
+  threadId?: string;
+  types?: RecordType[];
 }
 
 export type BoardErrorCode = 'not_found' | 'conflict' | 'forbidden' | 'invalid';
@@ -114,6 +125,39 @@ const WRITER_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 /** The name the board writes under when it changes something itself, such as a lease running out. */
 export const BOARD_ACTOR = 'board';
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+
+/** "@name" at the start or after anything that is not part of a name. */
+const MENTION = /(?:^|[^a-z0-9._-])@([a-z0-9][a-z0-9._-]{0,39})/g;
+
+/** When a holder gets pinged: once the last fifth of the lease is left. */
+function pingAt(row: { lease_expires_at: string | null; lease_ms: number | null }): number {
+  const end = Date.parse(row.lease_expires_at ?? '');
+  return end - (row.lease_ms ?? DEFAULT_LEASE_MS) / 5;
+}
+
+interface RecordRow {
+  seq: number;
+  type: RecordType;
+  at: string;
+  actor: string;
+  channel: string | null;
+  thread_id: string | null;
+  summary: string;
+  for_writers: string;
+}
+
+function toRecord(row: RecordRow): BoardRecord {
+  return {
+    seq: row.seq,
+    type: row.type,
+    at: row.at,
+    actor: row.actor,
+    channel: row.channel,
+    threadId: row.thread_id,
+    summary: row.summary,
+    for: row.for_writers.trim() ? row.for_writers.trim().split(' ') : [],
+  };
+}
 
 const id = (prefix: string) => `${prefix}_${randomBytes(5).toString('hex')}`;
 const quote = (title: string) => `“${title}”`;
@@ -147,7 +191,8 @@ CREATE TABLE IF NOT EXISTS threads (
   lease_expires_at TEXT,
   question_id TEXT,
   question_text TEXT,
-  outcome TEXT
+  outcome TEXT,
+  pinged_at TEXT
 );
 CREATE INDEX IF NOT EXISTS threads_by_channel ON threads(channel, created_at);
 CREATE TABLE IF NOT EXISTS messages (
@@ -166,7 +211,8 @@ CREATE TABLE IF NOT EXISTS records (
   actor TEXT NOT NULL,
   channel TEXT,
   thread_id TEXT,
-  summary TEXT NOT NULL
+  summary TEXT NOT NULL,
+  for_writers TEXT NOT NULL DEFAULT ''
 );
 CREATE TRIGGER IF NOT EXISTS records_append_only_update BEFORE UPDATE ON records
   BEGIN SELECT RAISE(ABORT, 'the record is append-only'); END;
@@ -191,6 +237,7 @@ interface ThreadRow {
   question_id: string | null;
   question_text: string | null;
   outcome: string | null;
+  pinged_at: string | null;
 }
 
 export interface BoardOptions {
@@ -211,6 +258,28 @@ export class Board {
     this.#db.run('PRAGMA busy_timeout = 5000');
     this.#db.run('PRAGMA foreign_keys = ON');
     this.#db.run(SCHEMA);
+    this.#migrate();
+  }
+
+  /** Adds the columns a board made by an earlier version lacks. */
+  #migrate(): void {
+    const has = (table: string, column: string) =>
+      this.#db
+        .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+        .all()
+        .some((row) => row.name === column);
+    if (!has('threads', 'pinged_at')) this.#db.run('ALTER TABLE threads ADD COLUMN pinged_at TEXT');
+    if (!has('records', 'for_writers')) {
+      this.#db.run("ALTER TABLE records ADD COLUMN for_writers TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
+  /**
+   * Does what time alone does: tasks whose holder has gone quiet get a ping before the lease runs out, and tasks whose
+   * lease ran out go back to the pool. Reads do this too; a server calls it on a timer so pings go out unasked.
+   */
+  tick(): void {
+    this.#sweep();
   }
 
   close(): void {
@@ -323,32 +392,59 @@ export class Board {
       }));
   }
 
-  /** Records after `cursor` (a `seq`), oldest first. */
-  recordsAfter(cursor: number, limit = 200): BoardRecord[] {
+  /** Records after `cursor` (a `seq`), oldest first, narrowed by `filter`. */
+  recordsAfter(cursor: number, limit = 200, filter: RecordFilter = {}): BoardRecord[] {
     this.#sweep();
+    const where = ['seq > ?'];
+    const values: (string | number)[] = [cursor];
+    if (filter.for) {
+      where.push("instr(for_writers, ' ' || ? || ' ') > 0");
+      values.push(filter.for);
+    }
+    if (filter.channel) {
+      where.push('channel = ?');
+      values.push(filter.channel);
+    }
+    if (filter.threadId) {
+      where.push('thread_id = ?');
+      values.push(filter.threadId);
+    }
+    if (filter.types && filter.types.length > 0) {
+      where.push(`type IN (${filter.types.map(() => '?').join(', ')})`);
+      values.push(...filter.types);
+    }
+    values.push(Math.min(Math.max(limit, 1), 1000));
     return this.#db
-      .query<
-        {
-          seq: number;
-          type: RecordType;
-          at: string;
-          actor: string;
-          channel: string | null;
-          thread_id: string | null;
-          summary: string;
-        },
-        [number, number]
-      >('SELECT * FROM records WHERE seq > ? ORDER BY seq LIMIT ?')
-      .all(cursor, Math.min(Math.max(limit, 1), 1000))
-      .map((row) => ({
-        seq: row.seq,
-        type: row.type,
-        at: row.at,
-        actor: row.actor,
-        channel: row.channel,
-        threadId: row.thread_id,
-        summary: row.summary,
-      }));
+      .query<RecordRow, (string | number)[]>(`SELECT * FROM records WHERE ${where.join(' AND ')} ORDER BY seq LIMIT ?`)
+      .all(...values)
+      .map(toRecord);
+  }
+
+  /** The newest records that match, oldest first: what a reader that just arrived wants to see. */
+  latestRecords(limit: number, filter: RecordFilter = {}): BoardRecord[] {
+    this.#sweep();
+    const where = ['1 = 1'];
+    const values: (string | number)[] = [];
+    if (filter.for) {
+      where.push("instr(for_writers, ' ' || ? || ' ') > 0");
+      values.push(filter.for);
+    }
+    if (filter.channel) {
+      where.push('channel = ?');
+      values.push(filter.channel);
+    }
+    if (filter.threadId) {
+      where.push('thread_id = ?');
+      values.push(filter.threadId);
+    }
+    values.push(Math.min(Math.max(limit, 1), 1000));
+    return this.#db
+      .query<RecordRow, (string | number)[]>(
+        `SELECT * FROM records WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ?`,
+      )
+      .all(...values)
+      .map(toRecord)
+      .reverse();
   }
 
   /** The position of the newest record, 0 on an empty board. */
@@ -398,7 +494,14 @@ export class Board {
           isTask ? 'open' : null,
           JSON.stringify(dependsOn),
         );
-      this.#record('thread.created', actor.name, input.channel, threadId, `${actor.name} posted ${quote(title)}`);
+      this.#record(
+        'thread.created',
+        actor.name,
+        input.channel,
+        threadId,
+        `${actor.name} posted ${quote(title)}`,
+        this.#mentions(`${title} ${input.body ?? ''}`),
+      );
       return this.#view(this.#row(threadId));
     });
   }
@@ -409,7 +512,14 @@ export class Board {
     return this.#tx(() => {
       const row = this.#row(threadId);
       const message = this.#append(row, actor.name, 'post', body);
-      this.#record('message.posted', actor.name, row.channel, threadId, `${actor.name} wrote on ${quote(row.title)}`);
+      this.#record(
+        'message.posted',
+        actor.name,
+        row.channel,
+        threadId,
+        `${actor.name} wrote on ${quote(row.title)}`,
+        this.#mentions(body),
+      );
       return message;
     });
   }
@@ -444,6 +554,7 @@ export class Board {
         claimed_by: actor.name,
         lease_ms: lease,
         lease_expires_at: this.#leaseEnd(lease),
+        pinged_at: null,
       });
       this.#record('task.claimed', actor.name, row.channel, row.id, `${actor.name} took ${quote(row.title)}`);
       return this.#view(this.#row(row.id));
@@ -458,9 +569,20 @@ export class Board {
     const body = required(text, 'A progress update needs some text.');
     return this.#holding(threadId, actor, (row) => {
       const lease = leaseMs === undefined ? (row.lease_ms ?? DEFAULT_LEASE_MS) : clampLease(leaseMs);
-      this.#update(row.id, { lease_ms: lease, lease_expires_at: row.question_id ? null : this.#leaseEnd(lease) });
+      this.#update(row.id, {
+        lease_ms: lease,
+        lease_expires_at: row.question_id ? null : this.#leaseEnd(lease),
+        pinged_at: null,
+      });
       this.#append(row, actor.name, 'progress', body);
-      this.#record('task.progress', actor.name, row.channel, row.id, `${actor.name}: ${clip(body)}`);
+      this.#record(
+        'task.progress',
+        actor.name,
+        row.channel,
+        row.id,
+        `${actor.name}: ${clip(body)}`,
+        this.#mentions(body),
+      );
     });
   }
 
@@ -478,6 +600,7 @@ export class Board {
         row.channel,
         row.id,
         `${actor.name} asked on ${quote(row.title)}: ${clip(body)}`,
+        [row.created_by, ...this.#mentions(body)],
       );
     });
   }
@@ -496,9 +619,13 @@ export class Board {
         question_id: null,
         question_text: null,
         lease_expires_at: this.#leaseEnd(row.lease_ms ?? DEFAULT_LEASE_MS),
+        pinged_at: null,
       });
       this.#append(row, actor.name, 'answer', body);
-      this.#record('task.answered', actor.name, row.channel, row.id, `${actor.name} answered on ${quote(row.title)}`);
+      this.#record('task.answered', actor.name, row.channel, row.id, `${actor.name} answered on ${quote(row.title)}`, [
+        row.claimed_by ?? '',
+        ...this.#mentions(body),
+      ]);
       return this.#view(this.#row(row.id));
     });
   }
@@ -506,7 +633,10 @@ export class Board {
   complete(threadId: string, actor: Writer, outcome: string | undefined): ThreadView {
     return this.#holding(threadId, actor, (row) => {
       this.#finish(row, 'completed', outcome?.trim() || null, actor.name);
-      this.#record('task.completed', actor.name, row.channel, row.id, `${actor.name} finished ${quote(row.title)}`);
+      this.#record('task.completed', actor.name, row.channel, row.id, `${actor.name} finished ${quote(row.title)}`, [
+        row.created_by,
+        ...this.#mentions(outcome ?? ''),
+      ]);
     });
   }
 
@@ -520,6 +650,7 @@ export class Board {
         row.channel,
         row.id,
         `${actor.name} could not finish ${quote(row.title)}: ${clip(body)}`,
+        [row.created_by, ...this.#mentions(body)],
       );
     });
   }
@@ -541,6 +672,7 @@ export class Board {
         row.channel,
         row.id,
         `${quote(row.title)} is back in the pool (${why})`,
+        [row.created_by],
       );
       return this.#view(this.#row(row.id));
     });
@@ -555,7 +687,10 @@ export class Board {
         throw new BoardError('conflict', `${row.id} is ${task.state}; only an open or held task can be cancelled.`);
       }
       this.#finish(row, 'cancelled', reason?.trim() || null, actor.name);
-      this.#record('task.cancelled', actor.name, row.channel, row.id, `${actor.name} cancelled ${quote(row.title)}`);
+      this.#record('task.cancelled', actor.name, row.channel, row.id, `${actor.name} cancelled ${quote(row.title)}`, [
+        row.claimed_by ?? '',
+        ...this.#mentions(reason ?? ''),
+      ]);
       return this.#view(this.#row(row.id));
     });
   }
@@ -573,7 +708,14 @@ export class Board {
         );
       }
       this.#reopen(row, actor.name, note?.trim() || `${actor.name} reopened it`);
-      this.#record('task.reopened', actor.name, row.channel, row.id, `${actor.name} reopened ${quote(row.title)}`);
+      this.#record(
+        'task.reopened',
+        actor.name,
+        row.channel,
+        row.id,
+        `${actor.name} reopened ${quote(row.title)}`,
+        this.#mentions(note ?? ''),
+      );
       return this.#view(this.#row(row.id));
     });
   }
@@ -592,8 +734,12 @@ export class Board {
     return new Date(this.#now().getTime() + ms).toISOString();
   }
 
-  /** Leases that ran out put their tasks back in the pool, on the record. */
+  /**
+   * Time's own changes, on the record: a holder whose lease is nearly out (the last fifth of it) is pinged once, and a
+   * lease that ran out puts the task back in the pool.
+   */
   #sweep(): void {
+    this.#ping();
     const at = this.#stamp();
     const expired = this.#db
       .query<ThreadRow, [string]>("SELECT * FROM threads WHERE state = 'claimed' AND lease_expires_at <= ?")
@@ -611,9 +757,45 @@ export class Board {
           fresh.channel,
           fresh.id,
           `${quote(fresh.title)} is back in the pool (lease ran out)`,
+          [fresh.claimed_by ?? '', fresh.created_by],
         );
       }
     });
+  }
+
+  #ping(): void {
+    const now = this.#now().getTime();
+    const due = this.#db
+      .query<ThreadRow, []>(
+        "SELECT * FROM threads WHERE state = 'claimed' AND lease_expires_at IS NOT NULL AND pinged_at IS NULL",
+      )
+      .all()
+      .filter((row) => now >= pingAt(row));
+    if (due.length === 0) return;
+    this.#tx(() => {
+      for (const row of due) {
+        const fresh = this.#row(row.id);
+        if (fresh.state !== 'claimed' || fresh.lease_expires_at === null || fresh.pinged_at !== null) continue;
+        if (now >= Date.parse(fresh.lease_expires_at) || now < pingAt(fresh)) continue;
+        this.#db.query('UPDATE threads SET pinged_at = ? WHERE id = ?').run(this.#stamp(), fresh.id);
+        this.#record(
+          'task.ping',
+          BOARD_ACTOR,
+          fresh.channel,
+          fresh.id,
+          `Still on ${quote(fresh.title)}? Its lease runs out at ${fresh.lease_expires_at}; task_progress keeps it.`,
+          [fresh.claimed_by ?? ''],
+        );
+      }
+    });
+  }
+
+  /** Writers named with @ in some text, such as "@codex": only names the board knows. */
+  #mentions(text: string): string[] {
+    const names = [...text.matchAll(MENTION)].map((match) => (match[1] ?? '').replace(/[._-]+$/, ''));
+    if (names.length === 0) return [];
+    const known = new Set(this.listWriters().map((writer) => writer.name));
+    return names.filter((name) => known.has(name));
   }
 
   #ensureChannel(name: string, description: string | undefined, actor: string): boolean {
@@ -730,6 +912,7 @@ export class Board {
       question_id: null,
       question_text: null,
       outcome: null,
+      pinged_at: null,
     });
     this.#append(row, actor, 'note', note);
   }
@@ -750,10 +933,21 @@ export class Board {
     return message;
   }
 
-  #record(type: RecordType, actor: string, channel: string | null, threadId: string | null, summary: string): void {
+  #record(
+    type: RecordType,
+    actor: string,
+    channel: string | null,
+    threadId: string | null,
+    summary: string,
+    forWriters: string[] = [],
+  ): void {
+    // Nobody is told of their own change. Stored as " a b " so a name is found whole.
+    const names = [...new Set(forWriters)].filter((name) => name && name !== actor && name !== BOARD_ACTOR);
     this.#db
-      .query('INSERT INTO records (type, at, actor, channel, thread_id, summary) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(type, this.#stamp(), actor, channel, threadId, summary);
+      .query(
+        'INSERT INTO records (type, at, actor, channel, thread_id, summary, for_writers) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(type, this.#stamp(), actor, channel, threadId, summary, names.length > 0 ? ` ${names.join(' ')} ` : '');
   }
 }
 
