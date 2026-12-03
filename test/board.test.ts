@@ -26,17 +26,24 @@ function code(work: () => unknown): string | undefined {
 }
 
 describe('channels and threads', () => {
-  test('a thread opens its channel and every channel above it', () => {
+  test('posting a thread opens its channel', () => {
     const { board } = setup();
-    board.createThread({ channel: 'jarvish/ui', title: 'Fix the notch' }, jarvis);
-    expect(board.listChannels().map((channel) => channel.path)).toEqual(['jarvish', 'jarvish/ui']);
+    board.createThread({ channel: 'jarvish', title: 'Fix the notch' }, jarvis);
+    expect(board.listChannels().map((channel) => channel.name)).toEqual(['jarvish']);
     expect(board.listThreads({ channel: 'jarvish' })).toHaveLength(1);
   });
 
-  test('refuses channel paths that are not lowercase segments', () => {
+  test('a channel can be opened on its own, once', () => {
+    const { board } = setup();
+    expect(board.createChannel('ideas', 'Things to try', jarvis).created).toBe(true);
+    expect(board.createChannel('ideas', undefined, codex).created).toBe(false);
+    expect(board.listChannels()[0]?.description).toBe('Things to try');
+  });
+
+  test('refuses channel names that are not one lowercase word', () => {
     const { board } = setup();
     expect(code(() => board.createThread({ channel: 'Jarvish', title: 'x' }, jarvis))).toBe('invalid');
-    expect(code(() => board.createThread({ channel: 'a//b', title: 'x' }, jarvis))).toBe('invalid');
+    expect(code(() => board.createThread({ channel: 'jarvish/ui', title: 'x' }, jarvis))).toBe('invalid');
   });
 
   test('a discussion has no task and cannot be claimed', () => {
@@ -155,14 +162,32 @@ describe('leases', () => {
     expect(last?.actor).toBe('board');
   });
 
-  test('renewing keeps the task', () => {
+  test('progress starts the lease again, at the length it was taken with', () => {
     const { board, advance } = setup();
     const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
     board.claim({ threadId: id }, codex, 60_000);
     advance(50_000);
-    board.renew(id, codex, 60_000);
+    board.progress(id, codex, 'Still on it');
     advance(50_000);
     expect(board.getThread(id).task?.claimedBy).toBe('codex');
+    advance(20_000);
+    expect(board.getThread(id).task?.state).toBe('open');
+  });
+
+  test('the lease stops while a question waits, and starts again with the answer', () => {
+    const { board, advance } = setup();
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
+    board.claim({ threadId: id }, codex, 60_000);
+    board.ask(id, codex, 'Which one?');
+    advance(60 * 60_000);
+    expect(board.getThread(id).task?.claimedBy).toBe('codex');
+    board.progress(id, codex, 'Waiting on the answer');
+    expect(board.getThread(id).task?.leaseExpiresAt).toBeNull();
+    board.answer(id, jarvis, 'The blue one');
+    advance(50_000);
+    expect(board.getThread(id).task?.claimedBy).toBe('codex');
+    advance(20_000);
+    expect(board.getThread(id).task?.state).toBe('open');
   });
 
   test('the holder or the poster can release it', () => {

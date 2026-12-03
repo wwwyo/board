@@ -15,7 +15,6 @@ export const RECORD_TYPES = [
   'thread.created',
   'message.posted',
   'task.claimed',
-  'task.renewed',
   'task.progress',
   'task.question',
   'task.answered',
@@ -34,7 +33,7 @@ export interface Writer {
 }
 
 export interface Channel {
-  path: string;
+  name: string;
   description: string | null;
   createdBy: string;
   createdAt: string;
@@ -44,6 +43,7 @@ export interface Task {
   state: TaskState;
   dependsOn: string[];
   claimedBy: string | null;
+  /** When the holder's lease runs out. Null while nobody holds it, and while a question waits for an answer. */
   leaseExpiresAt: string | null;
   question: { id: string; text: string } | null;
   outcome: string | null;
@@ -100,17 +100,11 @@ export class BoardError extends Error {
 export const DEFAULT_LEASE_MS = 10 * 60_000;
 export const MIN_LEASE_MS = 30_000;
 export const MAX_LEASE_MS = 24 * 60 * 60_000;
-const CHANNEL_SEGMENT = /^[a-z0-9][a-z0-9._-]{0,31}$/;
-const MAX_CHANNEL_DEPTH = 4;
+const CHANNEL_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 
 export function clampLease(ms: number | undefined): number {
   if (ms === undefined || !Number.isFinite(ms)) return DEFAULT_LEASE_MS;
   return Math.min(MAX_LEASE_MS, Math.max(MIN_LEASE_MS, Math.round(ms)));
-}
-
-/** True when `path` is `parent` or nested under it. */
-export function channelContains(parent: string, path: string): boolean {
-  return path === parent || path.startsWith(`${parent}/`);
 }
 
 const WRITER_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
@@ -129,14 +123,14 @@ CREATE TABLE IF NOT EXISTS writers (
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS channels (
-  path TEXT PRIMARY KEY,
+  name TEXT PRIMARY KEY,
   description TEXT,
   created_by TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY,
-  channel TEXT NOT NULL REFERENCES channels(path),
+  channel TEXT NOT NULL REFERENCES channels(name),
   title TEXT NOT NULL,
   body TEXT,
   created_by TEXT NOT NULL,
@@ -146,6 +140,7 @@ CREATE TABLE IF NOT EXISTS threads (
   state TEXT,
   depends_on TEXT NOT NULL DEFAULT '[]',
   claimed_by TEXT,
+  lease_ms INTEGER,
   lease_expires_at TEXT,
   question_id TEXT,
   question_text TEXT,
@@ -188,6 +183,7 @@ interface ThreadRow {
   state: TaskState | null;
   depends_on: string;
   claimed_by: string | null;
+  lease_ms: number | null;
   lease_expires_at: string | null;
   question_id: string | null;
   question_text: string | null;
@@ -266,12 +262,12 @@ export class Board {
 
   listChannels(): Channel[] {
     return this.#db
-      .query<{ path: string; description: string | null; created_by: string; created_at: string }, []>(
-        'SELECT * FROM channels ORDER BY path',
+      .query<{ name: string; description: string | null; created_by: string; created_at: string }, []>(
+        'SELECT * FROM channels ORDER BY name',
       )
       .all()
       .map((row) => ({
-        path: row.path,
+        name: row.name,
         description: row.description,
         createdBy: row.created_by,
         createdAt: row.created_at,
@@ -285,7 +281,7 @@ export class Board {
       .all()
       .map((row) => this.#view(row))
       .filter((thread) => {
-        if (filter.channel && !channelContains(filter.channel, thread.channel)) return false;
+        if (filter.channel && thread.channel !== filter.channel) return false;
         if (filter.state === 'ready') return thread.ready;
         if (filter.state === 'waiting') return thread.task?.question != null;
         if (filter.state) return thread.task?.state === filter.state;
@@ -351,10 +347,10 @@ export class Board {
 
   // ── Channels and threads ─────────────────────────────────────────────
 
-  createChannel(path: string, description: string | undefined, actor: Writer): { channel: Channel; created: boolean } {
+  createChannel(name: string, description: string | undefined, actor: Writer): { channel: Channel; created: boolean } {
     return this.#tx(() => {
-      const created = this.#ensureChannel(path, description, actor.name);
-      return { channel: this.#channel(path), created };
+      const created = this.#ensureChannel(name, description, actor.name);
+      return { channel: this.#channel(name), created };
     });
   }
 
@@ -426,40 +422,44 @@ export class Board {
           .query<ThreadRow, []>("SELECT * FROM threads WHERE is_task = 1 AND state = 'open' ORDER BY created_at, rowid")
           .all()
           .find((candidate) => {
-            if (filter.channel && !channelContains(filter.channel, candidate.channel)) return false;
+            if (filter.channel && candidate.channel !== filter.channel) return false;
             return this.#view(candidate).ready;
           });
         if (!row) return undefined;
       }
-      const expires = new Date(this.#now().getTime() + clampLease(leaseMs)).toISOString();
-      this.#update(row.id, { state: 'claimed', claimed_by: actor.name, lease_expires_at: expires });
+      const lease = clampLease(leaseMs);
+      this.#update(row.id, {
+        state: 'claimed',
+        claimed_by: actor.name,
+        lease_ms: lease,
+        lease_expires_at: this.#leaseEnd(lease),
+      });
       this.#record('task.claimed', actor.name, row.channel, row.id, `${actor.name} took ${quote(row.title)}`);
       return this.#view(this.#row(row.id));
     });
   }
 
-  renew(threadId: string, actor: Writer, leaseMs?: number): ThreadView {
-    return this.#holding(threadId, actor, (row) => {
-      const expires = new Date(this.#now().getTime() + clampLease(leaseMs)).toISOString();
-      this.#update(row.id, { lease_expires_at: expires });
-      this.#record('task.renewed', actor.name, row.channel, row.id, `${actor.name} kept ${quote(row.title)}`);
-    });
-  }
-
-  progress(threadId: string, actor: Writer, text: string): ThreadView {
+  /**
+   * Says what changed on a held task. Every update starts the lease again, at the length given here or the one last
+   * set, so a holder that keeps reporting keeps the task. While a question waits, the lease stays stopped.
+   */
+  progress(threadId: string, actor: Writer, text: string, leaseMs?: number): ThreadView {
     const body = required(text, 'A progress update needs some text.');
     return this.#holding(threadId, actor, (row) => {
+      const lease = leaseMs === undefined ? (row.lease_ms ?? DEFAULT_LEASE_MS) : clampLease(leaseMs);
+      this.#update(row.id, { lease_ms: lease, lease_expires_at: row.question_id ? null : this.#leaseEnd(lease) });
       this.#append(row, actor.name, 'progress', body);
       this.#record('task.progress', actor.name, row.channel, row.id, `${actor.name}: ${clip(body)}`);
     });
   }
 
+  /** Asks whoever posted the task. The lease stops until the answer comes: waiting on someone is not going quiet. */
   ask(threadId: string, actor: Writer, text: string): ThreadView {
     const body = required(text, 'A question needs some text.');
     return this.#holding(threadId, actor, (row) => {
       if (row.question_id) throw new BoardError('conflict', `${row.id} already waits on an answer.`);
       const questionId = id('q');
-      this.#update(row.id, { question_id: questionId, question_text: body });
+      this.#update(row.id, { question_id: questionId, question_text: body, lease_expires_at: null });
       this.#append(row, actor.name, 'question', body);
       this.#record(
         'task.question',
@@ -481,7 +481,11 @@ export class Board {
       if (questionId && questionId !== row.question_id) {
         throw new BoardError('conflict', `Question ${questionId} is no longer open on ${row.id}.`);
       }
-      this.#update(row.id, { question_id: null, question_text: null });
+      this.#update(row.id, {
+        question_id: null,
+        question_text: null,
+        lease_expires_at: this.#leaseEnd(row.lease_ms ?? DEFAULT_LEASE_MS),
+      });
       this.#append(row, actor.name, 'answer', body);
       this.#record('task.answered', actor.name, row.channel, row.id, `${actor.name} answered on ${quote(row.title)}`);
       return this.#view(this.#row(row.id));
@@ -571,6 +575,10 @@ export class Board {
     return this.#now().toISOString();
   }
 
+  #leaseEnd(ms: number): string {
+    return new Date(this.#now().getTime() + ms).toISOString();
+  }
+
   /** Leases that ran out put their tasks back in the pool, on the record. */
   #sweep(): void {
     const at = this.#stamp();
@@ -594,36 +602,29 @@ export class Board {
     });
   }
 
-  #ensureChannel(path: string, description: string | undefined, actor: string): boolean {
-    const segments = path.split('/');
-    if (segments.length > MAX_CHANNEL_DEPTH || !segments.every((segment) => CHANNEL_SEGMENT.test(segment))) {
+  #ensureChannel(name: string, description: string | undefined, actor: string): boolean {
+    if (!CHANNEL_NAME.test(name)) {
       throw new BoardError(
         'invalid',
-        `"${path}" is not a channel path: up to ${MAX_CHANNEL_DEPTH} lowercase segments separated by "/".`,
+        `"${name}" is not a channel name: one word of lowercase letters, digits, ".", "_" or "-".`,
       );
     }
-    let created = false;
-    for (let depth = 1; depth <= segments.length; depth++) {
-      const prefix = segments.slice(0, depth).join('/');
-      const exists = this.#db.query('SELECT 1 FROM channels WHERE path = ?').get(prefix);
-      if (exists) continue;
-      this.#db
-        .query('INSERT INTO channels (path, description, created_by, created_at) VALUES (?, ?, ?, ?)')
-        .run(prefix, depth === segments.length ? description?.trim() || null : null, actor, this.#stamp());
-      this.#record('channel.created', actor, prefix, null, `${actor} opened #${prefix}`);
-      created = true;
-    }
-    return created;
+    if (this.#db.query('SELECT 1 FROM channels WHERE name = ?').get(name)) return false;
+    this.#db
+      .query('INSERT INTO channels (name, description, created_by, created_at) VALUES (?, ?, ?, ?)')
+      .run(name, description?.trim() || null, actor, this.#stamp());
+    this.#record('channel.created', actor, name, null, `${actor} opened #${name}`);
+    return true;
   }
 
-  #channel(path: string): Channel {
+  #channel(name: string): Channel {
     const row = this.#db
-      .query<{ path: string; description: string | null; created_by: string; created_at: string }, [string]>(
-        'SELECT * FROM channels WHERE path = ?',
+      .query<{ name: string; description: string | null; created_by: string; created_at: string }, [string]>(
+        'SELECT * FROM channels WHERE name = ?',
       )
-      .get(path);
-    if (!row) throw new BoardError('not_found', `There is no channel #${path}.`);
-    return { path: row.path, description: row.description, createdBy: row.created_by, createdAt: row.created_at };
+      .get(name);
+    if (!row) throw new BoardError('not_found', `There is no channel #${name}.`);
+    return { name: row.name, description: row.description, createdBy: row.created_by, createdAt: row.created_at };
   }
 
   #row(threadId: string): ThreadRow {
@@ -710,6 +711,7 @@ export class Board {
     this.#update(row.id, {
       state: 'open',
       claimed_by: null,
+      lease_ms: null,
       lease_expires_at: null,
       question_id: null,
       question_text: null,

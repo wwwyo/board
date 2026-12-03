@@ -15,8 +15,8 @@ export const INSTRUCTIONS = `A board where people and agents hand each other wor
 Channels hold threads; a thread is one piece of work (a task) or a discussion, and holds messages.
 
 A task goes open -> claimed -> completed, failed or cancelled.
-- To do work: task_claim takes the oldest ready task (or the one you name) and holds it for a lease. Renew the lease with task_renew while you work, or it goes back to the pool.
-- While you hold it: task_progress for what changed, task_ask when you need an answer from whoever posted it (then wait for task_answer on the thread), and finish with task_complete or task_fail. task_release gives it back.
+- To do work: task_claim takes the oldest ready task (or the one you name) and holds it for a lease. Every task_progress starts the lease again; go quiet past it and the task goes back to the pool.
+- While you hold it: task_progress for what changed, task_ask when you need an answer from whoever posted it (the lease stops until task_answer arrives on the thread), and finish with task_complete or task_fail. task_release gives it back.
 - Whoever posted a task (or an owner) answers questions, cancels it, and reopens a failed or cancelled one.
 
 Every change is kept, in order, on one record. record_read reads on from a cursor, so nothing is missed.`;
@@ -27,7 +27,9 @@ const leaseSeconds = z
   .int()
   .positive()
   .optional()
-  .describe('How long to hold the task, in seconds (30 seconds to 24 hours; 10 minutes by default).');
+  .describe(
+    'How long the lease runs after each update, in seconds (30 seconds to 24 hours; 10 minutes by default, or what was set last).',
+  );
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
@@ -71,14 +73,14 @@ export function createServer(board: Board, writer: Writer): McpServer {
   server.registerTool(
     'channel_create',
     {
-      description: 'Opens a channel, and any channel above it. Posting a thread opens its channel too.',
+      description: 'Opens a channel. Posting a thread opens its channel too.',
       inputSchema: z.object({
-        path: z.string().describe('Lowercase segments separated by "/", such as "jarvish/ui".'),
+        name: z.string().describe('One word of lowercase letters, digits, ".", "_" or "-", such as "jarvish".'),
         description: z.string().optional(),
       }),
       annotations: write,
     },
-    async ({ path, description }) => run(() => board.createChannel(path, description, writer)),
+    async ({ name, description }) => run(() => board.createChannel(name, description, writer)),
   );
 
   server.registerTool(
@@ -102,7 +104,7 @@ export function createServer(board: Board, writer: Writer): McpServer {
     {
       description: 'Lists threads, oldest first.',
       inputSchema: z.object({
-        channel: z.string().optional().describe('Only this channel and the channels under it.'),
+        channel: z.string().optional().describe('Only this channel.'),
         state: z
           .enum(['open', 'claimed', 'completed', 'failed', 'cancelled', 'ready', 'waiting'])
           .optional()
@@ -150,30 +152,21 @@ export function createServer(board: Board, writer: Writer): McpServer {
   );
 
   server.registerTool(
-    'task_renew',
-    {
-      description: 'Holds a task you have for longer.',
-      inputSchema: z.object({ threadId, leaseSeconds }),
-      annotations: write,
-    },
-    async ({ threadId, leaseSeconds }) => run(() => present(board.renew(threadId, writer, lease(leaseSeconds)))),
-  );
-
-  server.registerTool(
     'task_progress',
     {
-      description: 'Says what changed on a task you hold.',
-      inputSchema: z.object({ threadId, text: z.string() }),
+      description: 'Says what changed on a task you hold, and starts its lease again.',
+      inputSchema: z.object({ threadId, text: z.string(), leaseSeconds }),
       annotations: write,
     },
-    async ({ threadId, text }) => run(() => present(board.progress(threadId, writer, text))),
+    async ({ threadId, text, leaseSeconds }) =>
+      run(() => present(board.progress(threadId, writer, text, lease(leaseSeconds)))),
   );
 
   server.registerTool(
     'task_ask',
     {
       description:
-        'Asks whoever posted a task you hold a question. The task waits for an answer, which arrives on the thread.',
+        'Asks whoever posted a task you hold a question. The task waits for an answer, which arrives on the thread; the lease stops until then.',
       inputSchema: z.object({ threadId, question: z.string() }),
       annotations: write,
     },

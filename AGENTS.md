@@ -48,7 +48,7 @@ bun run test
 - **Know only this repository.** Docs describe what the board is and how to run it. Do not describe or link to other repositories, the clients that use it, or business matters; those may point here, never the other way.
 - **Keep the record.** Every change is appended to one ordered record and nothing is deleted or trimmed. Cursors are positions in that record, so a client that reconnects reads on from where it stopped.
 - **Who wrote it comes from the connection, not from the caller's word.** Each writer has its own token; the board keeps names and places, never token values.
-- **Only the agent holding a task moves it forward** (progress, questions, renewing, finishing, failing, giving it back). Whoever posted it answers, cancels or reopens.
+- **Only the agent holding a task moves it forward** (progress, which also restarts the lease, questions, finishing, failing, giving it back). Whoever posted it answers, cancels or reopens.
 - **Never handle secret values.** No keys or tokens in the repository, logs or tool output. Write only names and places (environment variables the owner sets).
 - **Local first.** Everything works in the local process. It listens on 127.0.0.1 only and checks the Host, the Origin and a token on every HTTP request. Anything published, deployed or put on a domain is created by the owner; agents write the steps.
 - Docs are in English.
