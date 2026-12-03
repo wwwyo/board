@@ -17,7 +17,8 @@ board/
 ├── src/
 │   ├── main.ts       The command line: serve (HTTP), stdio, writer add/remove/list
 │   ├── board.ts      The board in SQLite: channels, threads, messages, the task's life, writers, the record
-│   ├── mcp.ts        The MCP tools over the board; the writer comes from the connection
+│   ├── mcp.ts        The MCP tools and resources over the board; the writer comes from the connection
+│   ├── watch.ts      Ticks the board (lease ping and expiry) and announces the resources each new record touches
 │   ├── http.ts       /mcp on 127.0.0.1: checks Host, refuses any Origin, needs a writer token
 │   └── config.ts     Where it listens (127.0.0.1 only) and where it keeps its data (BOARD_DIR)
 ├── test/             bun test

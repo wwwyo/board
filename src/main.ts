@@ -13,12 +13,14 @@ import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import type { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 
 import { Board, BoardError } from './board.ts';
 import { readDataDir, readListenConfig } from './config.ts';
-import { createFetch, MCP_PATH } from './http.ts';
+import { createHttp, MCP_PATH } from './http.ts';
 import { createServer } from './mcp.ts';
+import { watchBoard } from './watch.ts';
 
 const USAGE = `Usage:
   board serve
@@ -53,7 +55,9 @@ function main(args: string[]): void {
     if (board.listWriters().length === 0) {
       console.error('board: no writers yet; add one with `board writer add <name> --owner`.');
     }
-    Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: createFetch(board) });
+    const http = createHttp(board);
+    watchBoard(board, http.announce);
+    Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: http.fetch });
     console.error(`board: listening on http://${host}:${port}${MCP_PATH}`);
     return;
   }
@@ -62,7 +66,9 @@ function main(args: string[]): void {
     const board = openBoard();
     const token = process.env.BOARD_TOKEN ?? '';
     if (!board.writerFor(token)) fail('BOARD_TOKEN must hold a writer token.');
-    serveStdio(() => createServer(board, () => board.writerFor(token)), {
+    let server: McpServer | undefined;
+    watchBoard(board, (uri) => void server?.server.sendResourceUpdated({ uri }).catch(() => {}));
+    serveStdio(() => (server = createServer(board, () => board.writerFor(token))), {
       onerror: (error) => console.error(`board: ${error.message}`),
     });
     return;

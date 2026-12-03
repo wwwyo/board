@@ -1,5 +1,7 @@
 # 0001. One local MCP server over one record that is never trimmed
 
+The Tasks and Events parts are superseded by [0002](0002-subscriptions-instead-of-tasks-and-events.md).
+
 ## Context
 
 The board is where a person and their agents hand out work, and its record is the place to look back at who asked what, who did it and how it ended. Clients and agents already speak MCP, and the protocol's Tasks and Events extensions cover waiting on long work and following changes.

@@ -2,10 +2,20 @@
  * The board as an MCP server: one tool per thing a writer can do. Who is calling comes from the connection
  * (its token), never from an argument, and is looked up again on every call, so a removed writer stops at once.
  */
-import { McpServer } from '@modelcontextprotocol/server';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
-import { type Board, BoardError, describe, mcpStatus, type ThreadView, type Writer } from './board.ts';
+import {
+  type Board,
+  BoardError,
+  type BoardRecord,
+  describe,
+  mcpStatus,
+  RECORD_TYPES,
+  type RecordFilter,
+  type ThreadView,
+  type Writer,
+} from './board.ts';
 
 export const SERVER_NAME = 'board';
 export const SERVER_VERSION = '0.1.0';
@@ -19,7 +29,12 @@ A task goes open -> claimed -> completed, failed or cancelled.
 - While you hold it: task_progress for what changed, task_ask when you need an answer from whoever posted it (the lease stops until task_answer arrives on the thread), and finish with task_complete or task_fail. task_release gives it back.
 - Whoever posted a task (or an owner) answers questions, cancels it, and reopens a failed or cancelled one.
 
-Every change is kept, in order, on one record. record_read reads on from a cursor, so nothing is missed.`;
+Every change is kept, in order, on one record. record_read reads on from a cursor, so nothing is missed.
+
+To hear of changes instead of asking: subscribe to a resource and read on from your cursor when it changes.
+- board://inbox/{you}: what is for you (you were @mentioned, asked, answered, pinged, or a task you posted ended). Read it first.
+- board://channel/{name}, board://thread/{id}, board://record (everything).
+The board pings whoever holds a task when the last fifth of its lease is left; answer with task_progress.`;
 
 const threadId = z.string().describe('The thread id, such as t_0123456789.');
 const leaseSeconds = z
@@ -56,13 +71,28 @@ const lease = (seconds: number | undefined) => (seconds === undefined ? undefine
 /** Who a connection writes as, looked up afresh; undefined once the writer is removed. */
 export type WriterLookup = () => Writer | undefined;
 
+/** The resources a change touches, so subscribers to any of them hear of it. */
+export function resourcesFor(record: BoardRecord): string[] {
+  const uris = [RECORD_URI];
+  if (record.channel) uris.push(`board://channel/${record.channel}`);
+  if (record.threadId) uris.push(`board://thread/${record.threadId}`);
+  for (const name of record.for) uris.push(`board://inbox/${name}`);
+  return uris;
+}
+
+const RECORD_URI = 'board://record';
+const LATEST = 50;
+
 export function createServer(board: Board, lookup: WriterLookup): McpServer {
   const me = (): Writer => {
     const writer = lookup();
     if (!writer) throw new BoardError('forbidden', "This connection's writer has been removed from the board.");
     return writer;
   };
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
+  const server = new McpServer(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    { instructions: INSTRUCTIONS, capabilities: { resources: { subscribe: true } } },
+  );
   const read = { readOnlyHint: true, openWorldHint: false } as const;
   const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
 
@@ -253,15 +283,88 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
       inputSchema: z.object({
         cursor: z.number().int().min(0).optional().describe('0, or the cursor a previous read returned.'),
         limit: z.number().int().min(1).max(1000).optional(),
+        forMe: z
+          .boolean()
+          .optional()
+          .describe('Only what is for you: mentions, questions, answers, pings, and your tasks ending.'),
+        channel: z.string().optional(),
+        threadId: threadId.optional(),
+        types: z.array(z.enum(RECORD_TYPES)).optional(),
       }),
       annotations: read,
     },
-    async ({ cursor, limit }) =>
+    async ({ cursor, limit, forMe, channel, threadId, types }) =>
       run(() => {
-        const records = board.recordsAfter(cursor ?? 0, limit);
+        const filter: RecordFilter = { channel, threadId, types, for: forMe ? me().name : undefined };
+        const records = board.recordsAfter(cursor ?? 0, limit, filter);
+        // With a filter the cursor still moves past what was read, so the next read starts where this one stopped.
         return { records, cursor: records.at(-1)?.seq ?? cursor ?? 0 };
       }),
   );
+
+  // Resources: the newest records of each kind, to subscribe to. Reading on from a cursor is record_read's job.
+  const json = (uri: URL, records: BoardRecord[]) => ({
+    contents: [
+      {
+        uri: uri.href,
+        mimeType: 'application/json',
+        text: JSON.stringify({ records, cursor: records.at(-1)?.seq ?? 0 }, null, 2),
+      },
+    ],
+  });
+  const latest = (uri: URL, filter: RecordFilter) => {
+    me();
+    return json(uri, board.latestRecords(LATEST, filter));
+  };
+
+  server.registerResource(
+    'record',
+    RECORD_URI,
+    { title: 'Every change', description: `The newest ${LATEST} records.`, mimeType: 'application/json' },
+    async (uri) => latest(uri, {}),
+  );
+  server.registerResource(
+    'inbox',
+    new ResourceTemplate('board://inbox/{name}', { list: async () => ({ resources: inbox() }) }),
+    {
+      title: 'For you',
+      description:
+        'Changes for one writer: mentions, questions on tasks they posted, answers and pings on tasks they hold, and their tasks ending. Only that writer or an owner may read it.',
+      mimeType: 'application/json',
+    },
+    async (uri, { name }) => {
+      const writer = me();
+      const whose = String(name);
+      if (whose !== writer.name && !writer.owner) {
+        throw new BoardError('forbidden', `Only ${whose} or an owner may read ${whose}'s inbox.`);
+      }
+      return latest(uri, { for: whose });
+    },
+  );
+  server.registerResource(
+    'channel',
+    new ResourceTemplate('board://channel/{name}', {
+      list: async () => ({
+        resources: board.listChannels().map((channel) => ({
+          uri: `board://channel/${channel.name}`,
+          name: `#${channel.name}`,
+        })),
+      }),
+    }),
+    { title: 'A channel', description: 'Changes in one channel.', mimeType: 'application/json' },
+    async (uri, { name }) => latest(uri, { channel: String(name) }),
+  );
+  server.registerResource(
+    'thread',
+    new ResourceTemplate('board://thread/{id}', { list: undefined }),
+    { title: 'A thread', description: 'Changes on one thread.', mimeType: 'application/json' },
+    async (uri, { id }) => latest(uri, { threadId: String(id) }),
+  );
+
+  function inbox() {
+    const writer = lookup();
+    return writer ? [{ uri: `board://inbox/${writer.name}`, name: `For ${writer.name}` }] : [];
+  }
 
   return server;
 }

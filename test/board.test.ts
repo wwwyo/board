@@ -251,3 +251,95 @@ describe('writers', () => {
     expect(JSON.stringify(records)).not.toContain(token);
   });
 });
+
+describe('pings', () => {
+  test('a quiet holder is pinged once, when the last fifth of the lease is left', () => {
+    const { board, advance } = setup();
+    board.addWriter('codex');
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
+    board.claim({ threadId: id }, codex, 60_000);
+    advance(47_000);
+    board.tick();
+    expect(board.recordsAfter(0, 100, { types: ['task.ping'] })).toHaveLength(0);
+    advance(2_000);
+    board.tick();
+    board.tick();
+    const pings = board.recordsAfter(0, 100, { types: ['task.ping'] });
+    expect(pings).toHaveLength(1);
+    expect(pings[0]?.for).toEqual(['codex']);
+    expect(pings[0]?.actor).toBe('board');
+  });
+
+  test('progress answers the ping, and the next quiet stretch gets another', () => {
+    const { board, advance } = setup();
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
+    board.claim({ threadId: id }, codex, 60_000);
+    advance(50_000);
+    board.tick();
+    board.progress(id, codex, 'Still here');
+    advance(50_000);
+    board.tick();
+    expect(board.recordsAfter(0, 100, { types: ['task.ping'] })).toHaveLength(2);
+    expect(board.getThread(id).task?.claimedBy).toBe('codex');
+  });
+
+  test('no ping while a question waits', () => {
+    const { board, advance } = setup();
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
+    board.claim({ threadId: id }, codex, 60_000);
+    board.ask(id, codex, 'Which?');
+    advance(10 * 60_000);
+    board.tick();
+    expect(board.recordsAfter(0, 100, { types: ['task.ping'] })).toHaveLength(0);
+  });
+});
+
+describe('what is for whom', () => {
+  test('questions go to the poster, answers to the holder, the end back to the poster', () => {
+    const { board } = setup();
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
+    board.claim({ threadId: id }, codex);
+    board.ask(id, codex, 'Which?');
+    board.answer(id, jarvis, 'This');
+    board.complete(id, codex, 'Done');
+    const forOf = (type: string) => board.recordsAfter(0).find((record) => record.type === type)?.for;
+    expect(forOf('task.question')).toEqual(['jarvis']);
+    expect(forOf('task.answered')).toEqual(['codex']);
+    expect(forOf('task.completed')).toEqual(['jarvis']);
+    expect(forOf('task.claimed')).toEqual([]);
+  });
+
+  test('an @mention reaches a known writer, not an unknown name or the writer themself', () => {
+    const { board } = setup();
+    board.addWriter('codex');
+    board.addWriter('claude');
+    const { id } = board.createThread({ channel: 'ideas', title: 'Talk', task: false }, jarvis);
+    board.post(id, '@codex, what do you think? cc @claude. Not @nobody, and email@codex.dev is not one.', claude);
+    const posted = board.recordsAfter(0, 100, { types: ['message.posted'] })[0];
+    expect(posted?.for).toEqual(['codex']);
+    expect(board.recordsAfter(0, 100, { for: 'codex' }).map((record) => record.type)).toEqual(['message.posted']);
+  });
+
+  test('a lease that runs out tells the holder and the poster', () => {
+    const { board, advance } = setup();
+    const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, jarvis);
+    board.claim({ threadId: id }, codex, 60_000);
+    advance(61_000);
+    board.tick();
+    const released = board.recordsAfter(0, 100, { types: ['task.released'] })[0];
+    expect(released?.for.toSorted()).toEqual(['codex', 'jarvis']);
+  });
+
+  test('the record reads by channel and thread, and the newest few come oldest first', () => {
+    const { board } = setup();
+    const first = board.createThread({ channel: 'jarvish', title: 'One' }, jarvis);
+    board.createThread({ channel: 'seahorse', title: 'Two' }, jarvis);
+    board.post(first.id, 'note', jarvis);
+    expect(board.recordsAfter(0, 100, { channel: 'seahorse' }).map((record) => record.type)).toEqual([
+      'channel.created',
+      'thread.created',
+    ]);
+    expect(board.recordsAfter(0, 100, { threadId: first.id })).toHaveLength(2);
+    expect(board.latestRecords(2).map((record) => record.type)).toEqual(['thread.created', 'message.posted']);
+  });
+});
