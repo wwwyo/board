@@ -1,0 +1,11 @@
+[install]
+# Exact pins and a 7-day cooldown on new releases (in seconds).
+exact = true
+minimumReleaseAge = 604800
+
+[fmt]
+printWidth = 120
+singleQuote = true
+sortImports = true
+# Markdown, YAML and TOML stay as written.
+ignorePatterns = ["**/*.md", "**/*.yaml", "**/*.yml", "**/*.toml"]
