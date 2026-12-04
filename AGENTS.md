@@ -36,7 +36,7 @@ Tools are managed with mise.
 ```bash
 mise install
 bun install
-bun run start                     # the board (nothing to serve yet)
+bun run start                     # the board (`board` with mise activated: [shell_alias] in mise.toml)
 bun fmt --no-script --check       # formatting; bun fmt --no-script writes fixes
 bun run lint                      # oxlint
 bun run typecheck

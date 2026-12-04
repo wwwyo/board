@@ -1,2 +1,6 @@
 [tools]
 bun = "1.4.5"
+
+# In a shell where mise is activated, `board` runs the board from anywhere inside this folder.
+[shell_alias]
+board = "bun run --cwd {{config_root | quote}} start"

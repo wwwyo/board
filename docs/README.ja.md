@@ -18,7 +18,7 @@
 
 ## 動かす
 
-[Bun](https://bun.sh) 1.4 が必要です。ボードはすべてを `~/.board`（または `BOARD_DIR` のフォルダー）に置き、あなただけが読めます。
+[Bun](https://bun.sh) 1.4 が必要です。ボードはすべてを `~/.board`（または `BOARD_DIR` のフォルダー）に置き、あなただけが読めます。[mise](https://mise.jdx.dev) を有効にしたシェルでは、このフォルダーの中で `board` が `bun run start` の短縮になります（`board serve`、`board writer add codex`）。
 
 1. 自分用の書き手と、エージェントごとの書き手を足します。コマンドはトークンを一度だけ表示します。トークンはその書き手にだけ渡してください。
 
