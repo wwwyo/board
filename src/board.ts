@@ -8,7 +8,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 
 export type TaskState = 'open' | 'claimed' | 'completed' | 'failed' | 'cancelled';
-export type MessageKind = 'post' | 'progress' | 'question' | 'answer' | 'outcome' | 'note';
+export type MessageKind = 'post' | 'progress' | 'question' | 'answer' | 'outcome' | 'sent_back' | 'note';
 
 export const RECORD_TYPES = [
   'channel.created',
@@ -24,6 +24,12 @@ export const RECORD_TYPES = [
   'task.cancelled',
   'task.reopened',
   'task.ping',
+  'task.advanced',
+  'task.sent_back',
+  'channel.updated',
+  'member.joined',
+  'member.changed',
+  'member.left',
   'writer.added',
   'writer.removed',
 ] as const;
@@ -35,11 +41,39 @@ export interface Writer {
   owner: boolean;
 }
 
+/**
+ * One step a task in a channel goes through, such as "implement" then "review". The channel's owner sets them; a task
+ * keeps the stages its channel had when it was posted.
+ */
+export interface Stage {
+  name: string;
+  /** Only members the owner gave this role in the channel may take the task at this stage. */
+  role?: string;
+  /** Whoever finished any of these earlier stages may not take this one, so nobody reviews their own work. */
+  distinctFrom?: string[];
+  /** What the holder must hand in to finish this stage, by name, such as "pr". */
+  evidence?: string[];
+  /** The earlier stage task_send_back returns the task to, such as review returning it to "implement". */
+  sendBackTo?: string;
+}
+
 export interface Channel {
   name: string;
   description: string | null;
   createdBy: string;
   createdAt: string;
+  /** The stages a task posted here goes through; none means one step. */
+  stages: Stage[];
+  /** How many times a task may be sent back before it fails and waits on whoever posted it. */
+  maxSendBacks: number;
+}
+
+/** A writer that joined a channel. Only members take its tasks; the roles, set by an owner, open stages to them. */
+export interface Member {
+  channel: string;
+  writer: string;
+  roles: string[];
+  joinedAt: string;
 }
 
 export interface Task {
@@ -50,6 +84,18 @@ export interface Task {
   leaseExpiresAt: string | null;
   question: { id: string; text: string } | null;
   outcome: string | null;
+  /** The only writer who may take it (at its first stage, when it has stages). */
+  assignee: string | null;
+  /** Where it stands among its stages; null when it has none. */
+  stage: Stage | null;
+  stages: Stage[];
+  /** How many times it has been sent back, and how many it may be before it fails. */
+  sendBacks: number;
+  maxSendBacks: number;
+  /** Who finished each stage, every time it was finished. */
+  doneBy: Record<string, string[]>;
+  /** What was handed in at each stage, the last time it was finished. */
+  evidence: Record<string, Record<string, string>>;
 }
 
 export interface Thread {
@@ -112,6 +158,8 @@ export class BoardError extends Error {
 }
 
 export const DEFAULT_LEASE_MS = 10 * 60_000;
+export const DEFAULT_MAX_SEND_BACKS = 3;
+const MAX_STAGES = 10;
 export const MIN_LEASE_MS = 30_000;
 export const MAX_LEASE_MS = 24 * 60 * 60_000;
 const CHANNEL_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
@@ -122,6 +170,8 @@ export function clampLease(ms: number | undefined): number {
 }
 
 const WRITER_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+/** Stage, role and evidence names: one lowercase word, like channel names. */
+const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 /** The name the board writes under when it changes something itself, such as a lease running out. */
 export const BOARD_ACTOR = 'board';
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -173,7 +223,16 @@ CREATE TABLE IF NOT EXISTS channels (
   name TEXT PRIMARY KEY,
   description TEXT,
   created_by TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  stages TEXT NOT NULL DEFAULT '[]',
+  max_send_backs INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_SEND_BACKS}
+);
+CREATE TABLE IF NOT EXISTS members (
+  channel TEXT NOT NULL REFERENCES channels(name),
+  writer TEXT NOT NULL,
+  roles TEXT NOT NULL DEFAULT '[]',
+  joined_at TEXT NOT NULL,
+  PRIMARY KEY (channel, writer)
 );
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY,
@@ -192,7 +251,14 @@ CREATE TABLE IF NOT EXISTS threads (
   question_id TEXT,
   question_text TEXT,
   outcome TEXT,
-  pinged_at TEXT
+  pinged_at TEXT,
+  assignee TEXT,
+  stage TEXT,
+  stages TEXT NOT NULL DEFAULT '[]',
+  send_backs INTEGER NOT NULL DEFAULT 0,
+  max_send_backs INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_SEND_BACKS},
+  done_by TEXT NOT NULL DEFAULT '{}',
+  evidence TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS threads_by_channel ON threads(channel, created_at);
 CREATE TABLE IF NOT EXISTS messages (
@@ -238,6 +304,49 @@ interface ThreadRow {
   question_text: string | null;
   outcome: string | null;
   pinged_at: string | null;
+  assignee: string | null;
+  stage: string | null;
+  stages: string;
+  send_backs: number;
+  max_send_backs: number;
+  done_by: string;
+  evidence: string;
+}
+
+interface ChannelRow {
+  name: string;
+  description: string | null;
+  created_by: string;
+  created_at: string;
+  stages: string;
+  max_send_backs: number;
+}
+
+interface MemberRow {
+  channel: string;
+  writer: string;
+  roles: string;
+  joined_at: string;
+}
+
+function toChannel(row: ChannelRow): Channel {
+  return {
+    name: row.name,
+    description: row.description,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    stages: JSON.parse(row.stages) as Stage[],
+    maxSendBacks: row.max_send_backs,
+  };
+}
+
+function toMember(row: MemberRow): Member {
+  return {
+    channel: row.channel,
+    writer: row.writer,
+    roles: JSON.parse(row.roles) as string[],
+    joinedAt: row.joined_at,
+  };
 }
 
 export interface BoardOptions {
@@ -268,9 +377,21 @@ export class Board {
         .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
         .all()
         .some((row) => row.name === column);
-    if (!has('threads', 'pinged_at')) this.#db.run('ALTER TABLE threads ADD COLUMN pinged_at TEXT');
-    if (!has('records', 'for_writers')) {
-      this.#db.run("ALTER TABLE records ADD COLUMN for_writers TEXT NOT NULL DEFAULT ''");
+    const columns: [string, string, string][] = [
+      ['threads', 'pinged_at', 'TEXT'],
+      ['threads', 'assignee', 'TEXT'],
+      ['threads', 'stage', 'TEXT'],
+      ['threads', 'stages', "TEXT NOT NULL DEFAULT '[]'"],
+      ['threads', 'send_backs', 'INTEGER NOT NULL DEFAULT 0'],
+      ['threads', 'max_send_backs', `INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_SEND_BACKS}`],
+      ['threads', 'done_by', "TEXT NOT NULL DEFAULT '{}'"],
+      ['threads', 'evidence', "TEXT NOT NULL DEFAULT '{}'"],
+      ['channels', 'stages', "TEXT NOT NULL DEFAULT '[]'"],
+      ['channels', 'max_send_backs', `INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_SEND_BACKS}`],
+      ['records', 'for_writers', "TEXT NOT NULL DEFAULT ''"],
+    ];
+    for (const [table, column, type] of columns) {
+      if (!has(table, column)) this.#db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
   }
 
@@ -317,7 +438,11 @@ export class Board {
   removeWriter(name: string): boolean {
     return this.#tx(() => {
       const removed = this.#db.query('DELETE FROM writers WHERE name = ?').run(name).changes > 0;
-      if (removed) this.#record('writer.removed', BOARD_ACTOR, null, null, `${name} can no longer write`);
+      if (removed) {
+        // A writer that is gone belongs to no channel; what it wrote and did stays on the record.
+        this.#db.query('DELETE FROM members WHERE writer = ?').run(name);
+        this.#record('writer.removed', BOARD_ACTOR, null, null, `${name} can no longer write`);
+      }
       return removed;
     });
   }
@@ -341,20 +466,32 @@ export class Board {
   // ── Reading ──────────────────────────────────────────────────────────
 
   listChannels(): Channel[] {
-    return this.#db
-      .query<{ name: string; description: string | null; created_by: string; created_at: string }, []>(
-        'SELECT * FROM channels ORDER BY name',
-      )
-      .all()
-      .map((row) => ({
-        name: row.name,
-        description: row.description,
-        createdBy: row.created_by,
-        createdAt: row.created_at,
-      }));
+    return this.#db.query<ChannelRow, []>('SELECT * FROM channels ORDER BY name').all().map(toChannel);
   }
 
-  listThreads(filter: { channel?: string; state?: TaskState | 'ready' | 'waiting' } = {}): ThreadView[] {
+  listMembers(channel: string): Member[] {
+    this.#channel(channel);
+    return this.#db
+      .query<MemberRow, [string]>('SELECT * FROM members WHERE channel = ? ORDER BY writer')
+      .all(channel)
+      .map(toMember);
+  }
+
+  /** The channels a writer belongs to. */
+  channelsOf(writer: string): Member[] {
+    return this.#db
+      .query<MemberRow, [string]>('SELECT * FROM members WHERE writer = ? ORDER BY channel')
+      .all(writer)
+      .map(toMember);
+  }
+
+  /**
+   * Threads, oldest first. `takeableBy` keeps only the tasks that writer may take now: ready, in a channel it belongs
+   * to, at a stage its roles open, and not assigned to someone else.
+   */
+  listThreads(
+    filter: { channel?: string; state?: TaskState | 'ready' | 'waiting'; takeableBy?: Writer } = {},
+  ): ThreadView[] {
     this.#sweep();
     return this.#db
       .query<ThreadRow, []>('SELECT * FROM threads ORDER BY created_at, rowid')
@@ -362,6 +499,7 @@ export class Board {
       .map((row) => this.#view(row))
       .filter((thread) => {
         if (filter.channel && thread.channel !== filter.channel) return false;
+        if (filter.takeableBy && !(thread.ready && this.#whyNot(thread, filter.takeableBy) === undefined)) return false;
         if (filter.state === 'ready') return thread.ready;
         if (filter.state === 'waiting') return thread.task?.question != null;
         if (filter.state) return thread.task?.state === filter.state;
@@ -461,8 +599,95 @@ export class Board {
     });
   }
 
+  /**
+   * Sets the stages a task posted in a channel goes through, and how often it may be sent back. Only an owner may: a
+   * channel's rules are the person's, not an agent's. Tasks already posted keep the stages they were posted with.
+   */
+  setStages(channel: string, stages: Stage[], maxSendBacks: number | undefined, actor: Writer): Channel {
+    this.#ownerOnly(actor, "set a channel's stages");
+    const clean = checkStages(stages);
+    const max = maxSendBacks ?? DEFAULT_MAX_SEND_BACKS;
+    if (!Number.isInteger(max) || max < 0 || max > 100) {
+      throw new BoardError('invalid', 'maxSendBacks is a whole number from 0 to 100.');
+    }
+    return this.#tx(() => {
+      this.#ensureChannel(channel, undefined, actor.name);
+      this.#db
+        .query('UPDATE channels SET stages = ?, max_send_backs = ? WHERE name = ?')
+        .run(JSON.stringify(clean), max, channel);
+      const steps = clean.length > 0 ? clean.map((stage) => stage.name).join(' → ') : 'one step';
+      this.#record('channel.updated', actor.name, channel, null, `${actor.name} set #${channel}'s stages: ${steps}`);
+      return this.#channel(channel);
+    });
+  }
+
+  /** Joins a channel, so its tasks can be taken and what happens in it is worth hearing. Joining gives no roles. */
+  join(channel: string, actor: Writer): { member: Member; joined: boolean } {
+    return this.#tx(() => {
+      this.#channel(channel);
+      const existing = this.#member(channel, actor.name);
+      if (existing) return { member: existing, joined: false };
+      this.#db
+        .query('INSERT INTO members (channel, writer, roles, joined_at) VALUES (?, ?, ?, ?)')
+        .run(channel, actor.name, '[]', this.#stamp());
+      this.#record('member.joined', actor.name, channel, null, `${actor.name} joined #${channel}`);
+      return { member: this.#member(channel, actor.name) as Member, joined: true };
+    });
+  }
+
+  /** An owner makes a writer a member of a channel with these roles (replacing the ones it had). */
+  setMember(channel: string, writer: string, roles: string[], actor: Writer): Member {
+    this.#ownerOnly(actor, 'give roles');
+    const clean = [...new Set(roles.map((role) => role.trim()))];
+    for (const role of clean) {
+      if (!NAME.test(role)) throw new BoardError('invalid', `"${role}" is not a role name: one lowercase word.`);
+    }
+    return this.#tx(() => {
+      this.#channel(channel);
+      if (!this.listWriters().some((known) => known.name === writer)) {
+        throw new BoardError('not_found', `There is no writer named ${writer}.`);
+      }
+      const existing = this.#member(channel, writer);
+      if (existing) {
+        this.#db
+          .query('UPDATE members SET roles = ? WHERE channel = ? AND writer = ?')
+          .run(JSON.stringify(clean), channel, writer);
+      } else {
+        this.#db
+          .query('INSERT INTO members (channel, writer, roles, joined_at) VALUES (?, ?, ?, ?)')
+          .run(channel, writer, JSON.stringify(clean), this.#stamp());
+      }
+      const as = clean.length > 0 ? `as ${clean.join(', ')}` : 'with no roles';
+      this.#record(
+        'member.changed',
+        actor.name,
+        channel,
+        null,
+        `${actor.name} made ${writer} a member of #${channel} ${as}`,
+        [writer],
+      );
+      return this.#member(channel, writer) as Member;
+    });
+  }
+
+  /** Leaves a channel; an owner may also remove another member. Tasks already held stay with their holder. */
+  leave(channel: string, writer: string, actor: Writer): boolean {
+    if (writer !== actor.name) this.#ownerOnly(actor, 'remove another member');
+    return this.#tx(() => {
+      this.#channel(channel);
+      const removed =
+        this.#db.query('DELETE FROM members WHERE channel = ? AND writer = ?').run(channel, writer).changes > 0;
+      if (removed) {
+        const summary =
+          writer === actor.name ? `${writer} left #${channel}` : `${actor.name} removed ${writer} from #${channel}`;
+        this.#record('member.left', actor.name, channel, null, summary, [writer]);
+      }
+      return removed;
+    });
+  }
+
   createThread(
-    input: { channel: string; title: string; body?: string; task?: boolean; dependsOn?: string[] },
+    input: { channel: string; title: string; body?: string; task?: boolean; dependsOn?: string[]; assignee?: string },
     actor: Writer,
   ): ThreadView {
     const title = input.title.trim();
@@ -470,17 +695,25 @@ export class Board {
     const isTask = input.task ?? true;
     const dependsOn = [...new Set(input.dependsOn ?? [])];
     if (!isTask && dependsOn.length > 0) throw new BoardError('invalid', 'Only a task can depend on other tasks.');
+    const assignee = input.assignee?.trim() || null;
+    if (!isTask && assignee) throw new BoardError('invalid', 'Only a task can be assigned.');
     return this.#tx(() => {
       this.#ensureChannel(input.channel, undefined, actor.name);
       for (const dependency of dependsOn) {
         if (!this.#row(dependency).is_task) throw new BoardError('invalid', `${dependency} is not a task.`);
       }
+      if (assignee && !this.listWriters().some((known) => known.name === assignee)) {
+        throw new BoardError('not_found', `There is no writer named ${assignee}.`);
+      }
+      const channel = this.#channel(input.channel);
+      const stages = isTask ? channel.stages : [];
       const at = this.#stamp();
       const threadId = id('t');
       this.#db
         .query(
-          `INSERT INTO threads (id, channel, title, body, created_by, created_at, updated_at, is_task, state, depends_on)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO threads (id, channel, title, body, created_by, created_at, updated_at, is_task, state, depends_on,
+             assignee, stage, stages, max_send_backs)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           threadId,
@@ -493,16 +726,17 @@ export class Board {
           isTask ? 1 : 0,
           isTask ? 'open' : null,
           JSON.stringify(dependsOn),
+          assignee,
+          stages[0]?.name ?? null,
+          JSON.stringify(stages),
+          channel.maxSendBacks,
         );
-      this.#record(
-        'thread.created',
-        actor.name,
-        input.channel,
-        threadId,
-        `${actor.name} posted ${quote(title)}`,
-        this.#mentions(`${title} ${input.body ?? ''}`),
-      );
-      return this.#view(this.#row(threadId));
+      const row = this.#row(threadId);
+      this.#record('thread.created', actor.name, input.channel, threadId, `${actor.name} posted ${quote(title)}`, [
+        ...this.#takers(row),
+        ...this.#mentions(`${title} ${input.body ?? ''}`),
+      ]);
+      return this.#view(row);
     });
   }
 
@@ -526,7 +760,10 @@ export class Board {
 
   // ── The task's life ──────────────────────────────────────────────────
 
-  /** Takes the oldest ready task that matches, or the one named. Undefined when none is ready. */
+  /**
+   * Takes the oldest ready task the writer may take (in a channel, if given), or the one named. Undefined when there is
+   * none. A writer takes only tasks in channels it joined, at a stage its roles open, and not assigned to someone else.
+   */
   claim(filter: { threadId?: string; channel?: string }, actor: Writer, leaseMs?: number): ThreadView | undefined {
     this.#sweep();
     return this.#tx(() => {
@@ -538,13 +775,16 @@ export class Board {
         if (task.state === 'claimed' && task.claimedBy === actor.name) return view;
         if (task.state !== 'open') throw new BoardError('conflict', `${row.id} is ${describe(view)}.`);
         if (!view.ready) throw new BoardError('conflict', `${row.id} waits on ${view.blockedBy.join(', ')}.`);
+        const why = this.#whyNot(view, actor);
+        if (why) throw new BoardError('forbidden', `${actor.name} may not take ${row.id}: ${why}.`);
       } else {
         row = this.#db
           .query<ThreadRow, []>("SELECT * FROM threads WHERE is_task = 1 AND state = 'open' ORDER BY created_at, rowid")
           .all()
           .find((candidate) => {
             if (filter.channel && candidate.channel !== filter.channel) return false;
-            return this.#view(candidate).ready;
+            const view = this.#view(candidate);
+            return view.ready && this.#whyNot(view, actor) === undefined;
           });
         if (!row) return undefined;
       }
@@ -630,13 +870,108 @@ export class Board {
     });
   }
 
-  complete(threadId: string, actor: Writer, outcome: string | undefined): ThreadView {
+  /**
+   * Finishes the task, or its stage. A stage that asks for evidence is not finished without it. When another stage
+   * follows, the task goes back to the pool at that stage, for whoever its role opens it to.
+   */
+  complete(
+    threadId: string,
+    actor: Writer,
+    outcome: string | undefined,
+    evidence: Record<string, string> = {},
+  ): ThreadView {
     return this.#holding(threadId, actor, (row) => {
-      this.#finish(row, 'completed', outcome?.trim() || null, actor.name);
-      this.#record('task.completed', actor.name, row.channel, row.id, `${actor.name} finished ${quote(row.title)}`, [
-        row.created_by,
-        ...this.#mentions(outcome ?? ''),
-      ]);
+      const stages = stagesOf(row);
+      const stage = stages.find((candidate) => candidate.name === row.stage);
+      const handed = Object.fromEntries(
+        Object.entries(evidence)
+          .map(([key, value]) => [key.trim(), value.trim()] as const)
+          .filter(([key, value]) => key && value),
+      );
+      const missing = (stage?.evidence ?? []).filter((key) => !handed[key]);
+      if (missing.length > 0) {
+        throw new BoardError('invalid', `Finishing the ${stage?.name} stage needs evidence: ${missing.join(', ')}.`);
+      }
+      const said = [outcome?.trim(), ...Object.entries(handed).map(([key, value]) => `${key}: ${value}`)]
+        .filter(Boolean)
+        .join('\n');
+      const text = said || null;
+      if (!stage) {
+        this.#finish(row, 'completed', text, actor.name);
+        this.#record('task.completed', actor.name, row.channel, row.id, `${actor.name} finished ${quote(row.title)}`, [
+          row.created_by,
+          ...this.#mentions(said),
+        ]);
+        return;
+      }
+      const doneBy = JSON.parse(row.done_by) as Record<string, string[]>;
+      doneBy[stage.name] = [...new Set([...(doneBy[stage.name] ?? []), actor.name])];
+      const kept = { ...(JSON.parse(row.evidence) as Record<string, Record<string, string>>), [stage.name]: handed };
+      this.#update(row.id, { done_by: JSON.stringify(doneBy), evidence: JSON.stringify(kept) });
+      const next = stages[stages.indexOf(stage) + 1];
+      if (!next) {
+        this.#finish(row, 'completed', text, actor.name);
+        this.#record('task.completed', actor.name, row.channel, row.id, `${actor.name} finished ${quote(row.title)}`, [
+          row.created_by,
+          ...this.#mentions(said),
+        ]);
+        return;
+      }
+      if (text) this.#append(row, actor.name, 'outcome', text);
+      this.#reopen(row, actor.name, `${stage.name} is done; ${next.name} is next`, next.name);
+      this.#record(
+        'task.advanced',
+        actor.name,
+        row.channel,
+        row.id,
+        `${actor.name} finished the ${stage.name} stage of ${quote(row.title)}; ${next.name} is next`,
+        [row.created_by, ...this.#takers(this.#row(row.id)), ...this.#mentions(said)],
+      );
+    });
+  }
+
+  /**
+   * Sends the task back to an earlier stage, such as a review that asks for changes. Past the channel's limit it fails
+   * instead, and waits on whoever posted it to decide.
+   */
+  sendBack(threadId: string, actor: Writer, reason: string): ThreadView {
+    const body = required(reason, 'Say what needs to change.');
+    return this.#holding(threadId, actor, (row) => {
+      const stage = stagesOf(row).find((candidate) => candidate.name === row.stage);
+      if (!stage?.sendBackTo) {
+        throw new BoardError(
+          'invalid',
+          `${row.id} ${stage ? `is at ${stage.name}, which` : 'has no stages and'} sends nothing back; use task_fail.`,
+        );
+      }
+      const sendBacks = row.send_backs + 1;
+      if (sendBacks > row.max_send_backs) {
+        const why = `sent back ${sendBacks} times, more than #${row.channel} allows: ${body}`;
+        this.#update(row.id, { send_backs: sendBacks });
+        this.#finish(row, 'failed', why, actor.name);
+        this.#record(
+          'task.failed',
+          actor.name,
+          row.channel,
+          row.id,
+          `${quote(row.title)} needs a decision: ${clip(why)}`,
+          [row.created_by, ...this.#mentions(body)],
+        );
+        return;
+      }
+      const target = stage.sendBackTo;
+      this.#update(row.id, { send_backs: sendBacks });
+      this.#append(row, actor.name, 'sent_back', body);
+      this.#reopen(row, actor.name, `${actor.name} sent it back to ${target}`, target);
+      const doneBy = (JSON.parse(row.done_by) as Record<string, string[]>)[target] ?? [];
+      this.#record(
+        'task.sent_back',
+        actor.name,
+        row.channel,
+        row.id,
+        `${actor.name} sent ${quote(row.title)} back to ${target}: ${clip(body)}`,
+        [row.created_by, ...doneBy, ...this.#mentions(body)],
+      );
     });
   }
 
@@ -696,7 +1031,7 @@ export class Board {
   }
 
   /** Puts a failed or cancelled task back in the pool. */
-  reopen(threadId: string, actor: Writer, note?: string): ThreadView {
+  reopen(threadId: string, actor: Writer, note?: string, stage?: string): ThreadView {
     return this.#tx(() => {
       const row = this.#row(threadId);
       this.#mayDirect(row, actor, 'reopen');
@@ -707,14 +1042,20 @@ export class Board {
           `${row.id} is ${task.state}; only a failed or cancelled task can be reopened.`,
         );
       }
-      this.#reopen(row, actor.name, note?.trim() || `${actor.name} reopened it`);
+      if (stage !== undefined && !task.stages.some((candidate) => candidate.name === stage)) {
+        throw new BoardError('invalid', `${row.id} has no stage named ${stage}.`);
+      }
+      // Whoever reopens it has decided, so the send-backs count again from none.
+      this.#update(row.id, { send_backs: 0 });
+      this.#reopen(row, actor.name, note?.trim() || `${actor.name} reopened it`, stage);
+      const at = stage ? ` at ${stage}` : '';
       this.#record(
         'task.reopened',
         actor.name,
         row.channel,
         row.id,
-        `${actor.name} reopened ${quote(row.title)}`,
-        this.#mentions(note ?? ''),
+        `${actor.name} reopened ${quote(row.title)}${at}`,
+        [...this.#takers(this.#row(row.id)), ...this.#mentions(note ?? '')],
       );
       return this.#view(this.#row(row.id));
     });
@@ -814,13 +1155,53 @@ export class Board {
   }
 
   #channel(name: string): Channel {
-    const row = this.#db
-      .query<{ name: string; description: string | null; created_by: string; created_at: string }, [string]>(
-        'SELECT * FROM channels WHERE name = ?',
-      )
-      .get(name);
+    const row = this.#db.query<ChannelRow, [string]>('SELECT * FROM channels WHERE name = ?').get(name);
     if (!row) throw new BoardError('not_found', `There is no channel #${name}.`);
-    return { name: row.name, description: row.description, createdBy: row.created_by, createdAt: row.created_at };
+    return toChannel(row);
+  }
+
+  #member(channel: string, writer: string): Member | undefined {
+    const row = this.#db
+      .query<MemberRow, [string, string]>('SELECT * FROM members WHERE channel = ? AND writer = ?')
+      .get(channel, writer);
+    return row ? toMember(row) : undefined;
+  }
+
+  #ownerOnly(actor: Writer, what: string): void {
+    if (!actor.owner) throw new BoardError('forbidden', `Only an owner may ${what}.`);
+  }
+
+  /** Why a writer may not take a task at its current stage, or undefined when it may. */
+  #whyNot(thread: ThreadView, actor: Writer): string | undefined {
+    const task = thread.task;
+    if (!task) return 'it is a discussion';
+    const member = this.#member(thread.channel, actor.name);
+    if (!member) return `join #${thread.channel} first`;
+    const first = task.stages.length === 0 || task.stage?.name === task.stages[0]?.name;
+    if (task.assignee && first && task.assignee !== actor.name) return `it is assigned to ${task.assignee}`;
+    const stage = task.stage;
+    if (!stage) return undefined;
+    if (stage.role && !member.roles.includes(stage.role)) {
+      return `the ${stage.name} stage is for the ${stage.role} role in #${thread.channel}`;
+    }
+    const did = (stage.distinctFrom ?? []).find((earlier) => task.doneBy[earlier]?.includes(actor.name));
+    if (did) return `${actor.name} did the ${did} stage, and ${stage.name} needs someone else`;
+    return undefined;
+  }
+
+  /** Who is told a task is theirs to take: its assignee, or the members its stage's role opens it to. */
+  #takers(row: ThreadRow): string[] {
+    const view = this.#view(row);
+    const task = view.task;
+    if (!task || task.state !== 'open') return [];
+    const first = task.stages.length === 0 || task.stage?.name === task.stages[0]?.name;
+    if (task.assignee && first) return [task.assignee];
+    const role = task.stage?.role;
+    if (!role) return [];
+    return this.listMembers(view.channel)
+      .filter((member) => member.roles.includes(role))
+      .filter((member) => this.#whyNot(view, { name: member.writer, owner: false }) === undefined)
+      .map((member) => member.writer);
   }
 
   #row(threadId: string): ThreadRow {
@@ -837,6 +1218,7 @@ export class Board {
 
   #view(row: ThreadRow): ThreadView {
     const dependsOn = JSON.parse(row.depends_on) as string[];
+    const stages = stagesOf(row);
     const task: Task | null = row.is_task
       ? {
           state: row.state ?? 'open',
@@ -845,6 +1227,13 @@ export class Board {
           leaseExpiresAt: row.lease_expires_at,
           question: row.question_id ? { id: row.question_id, text: row.question_text ?? '' } : null,
           outcome: row.outcome,
+          assignee: row.assignee,
+          stage: stages.find((stage) => stage.name === row.stage) ?? null,
+          stages,
+          sendBacks: row.send_backs,
+          maxSendBacks: row.max_send_backs,
+          doneBy: JSON.parse(row.done_by) as Record<string, string[]>,
+          evidence: JSON.parse(row.evidence) as Record<string, Record<string, string>>,
         }
       : null;
     const blockedBy = dependsOn.filter(
@@ -903,8 +1292,10 @@ export class Board {
     if (outcome) this.#append(row, actor, 'outcome', outcome);
   }
 
-  #reopen(row: ThreadRow, actor: string, note: string): void {
+  /** Back in the pool, at the same stage or the one named. */
+  #reopen(row: ThreadRow, actor: string, note: string, stage?: string): void {
     this.#update(row.id, {
+      ...(stage === undefined ? {} : { stage }),
       state: 'open',
       claimed_by: null,
       lease_ms: null,
@@ -951,15 +1342,54 @@ export class Board {
   }
 }
 
-/** One phrase for where a thread stands, e.g. "held by codex" or "waiting for an answer". */
+/** One phrase for where a thread stands, e.g. "held by codex" or "ready for review". */
 export function describe(thread: ThreadView): string {
   const task = thread.task;
   if (!task) return 'a discussion';
+  const at = task.stage ? ` (${task.stage.name})` : '';
   if (task.state === 'claimed') {
-    return task.question ? `held by ${task.claimedBy}, waiting for an answer` : `held by ${task.claimedBy}`;
+    return task.question ? `held by ${task.claimedBy}${at}, waiting for an answer` : `held by ${task.claimedBy}${at}`;
   }
-  if (task.state === 'open') return thread.ready ? 'ready' : `waiting on ${thread.blockedBy.join(', ')}`;
+  if (task.state === 'open') return thread.ready ? `ready${at}` : `waiting on ${thread.blockedBy.join(', ')}`;
   return task.state;
+}
+
+function stagesOf(row: ThreadRow): Stage[] {
+  return JSON.parse(row.stages) as Stage[];
+}
+
+/** Checks a channel's stages and returns them without empty parts. */
+function checkStages(stages: Stage[]): Stage[] {
+  if (stages.length > MAX_STAGES) throw new BoardError('invalid', `A channel has at most ${MAX_STAGES} stages.`);
+  const seen: string[] = [];
+  return stages.map((stage) => {
+    const name = stage.name.trim();
+    if (!NAME.test(name)) throw new BoardError('invalid', `"${name}" is not a stage name: one lowercase word.`);
+    if (seen.includes(name)) throw new BoardError('invalid', `There are two stages named ${name}.`);
+    const role = stage.role?.trim() || undefined;
+    if (role && !NAME.test(role)) throw new BoardError('invalid', `"${role}" is not a role name: one lowercase word.`);
+    const evidence = [...new Set((stage.evidence ?? []).map((key) => key.trim()))];
+    for (const key of evidence) {
+      if (!NAME.test(key)) throw new BoardError('invalid', `"${key}" is not an evidence name: one lowercase word.`);
+    }
+    const distinctFrom = [...new Set(stage.distinctFrom ?? [])];
+    for (const earlier of distinctFrom) {
+      if (!seen.includes(earlier))
+        throw new BoardError('invalid', `${name} can only differ from an earlier stage, not ${earlier}.`);
+    }
+    const sendBackTo = stage.sendBackTo?.trim() || undefined;
+    if (sendBackTo && !seen.includes(sendBackTo)) {
+      throw new BoardError('invalid', `${name} can only send back to an earlier stage, not ${sendBackTo}.`);
+    }
+    seen.push(name);
+    return {
+      name,
+      ...(role ? { role } : {}),
+      ...(distinctFrom.length > 0 ? { distinctFrom } : {}),
+      ...(evidence.length > 0 ? { evidence } : {}),
+      ...(sendBackTo ? { sendBackTo } : {}),
+    };
+  });
 }
 
 function required(text: string, message: string): string {
