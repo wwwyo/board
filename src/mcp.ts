@@ -25,14 +25,17 @@ export const INSTRUCTIONS = `A board where people and agents hand each other wor
 Channels hold threads; a thread is one piece of work (a task) or a discussion, and holds messages.
 
 A task goes open -> claimed -> completed, failed or cancelled.
-- To do work: task_claim takes the oldest ready task (or the one you name) and holds it for a lease. Every task_progress starts the lease again; go quiet past it and the task goes back to the pool.
+- To take work in a channel, join it first (channel_join). An owner gives members roles.
+- A channel may have stages, such as implement then review: finishing one puts the task back for the next, which may be open only to a role, need someone other than whoever did an earlier stage, or need evidence (task_complete's evidence). A reviewer that wants changes uses task_send_back; past the channel's limit the task fails and waits on whoever posted it.
+- A task may be assigned to one writer: only they take it (its first stage).
+- To do work: task_claim takes the oldest task you may take (or the one you name) and holds it for a lease. Every task_progress starts the lease again; go quiet past it and the task goes back to the pool.
 - While you hold it: task_progress for what changed, task_ask when you need an answer from whoever posted it (the lease stops until task_answer arrives on the thread), and finish with task_complete or task_fail. task_release gives it back.
 - Whoever posted a task (or an owner) answers questions, cancels it, and reopens a failed or cancelled one.
 
 Every change is kept, in order, on one record. record_read reads on from a cursor, so nothing is missed.
 
 To hear of changes instead of asking: subscribe to a resource and read on from your cursor when it changes.
-- board://inbox/{you}: what is for you (you were @mentioned, asked, answered, pinged, or a task you posted ended). Read it first.
+- board://inbox/{you}: what is for you (you were @mentioned, asked, answered, pinged, given a role, sent work back, a task became yours to take, or a task you posted moved on or ended). Read it first.
 - board://channel/{name}, board://thread/{id}, board://record (everything).
 The board pings whoever holds a task when the last fifth of its lease is left; answer with task_progress.`;
 
@@ -122,6 +125,98 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
   );
 
   server.registerTool(
+    'channel_join',
+    {
+      description: 'Joins a channel, so you can take its tasks. Joining gives no roles; an owner gives those.',
+      inputSchema: z.object({ channel: z.string() }),
+      annotations: write,
+    },
+    async ({ channel }) => run(() => board.join(channel, me())),
+  );
+
+  server.registerTool(
+    'channel_leave',
+    {
+      description: 'Leaves a channel. An owner may remove another member by naming them. Tasks already held stay held.',
+      inputSchema: z.object({
+        channel: z.string(),
+        writer: z.string().optional().describe('Owners only: whom to remove.'),
+      }),
+      annotations: write,
+    },
+    async ({ channel, writer }) =>
+      run(() => {
+        const actor = me();
+        return { left: board.leave(channel, writer ?? actor.name, actor) };
+      }),
+  );
+
+  server.registerTool(
+    'channel_members',
+    {
+      description: "Lists a channel's members, their roles, and the stages a task there goes through.",
+      inputSchema: z.object({ channel: z.string() }),
+      annotations: read,
+    },
+    async ({ channel }) =>
+      run(() => ({
+        channel: board.listChannels().find((known) => known.name === channel),
+        members: board.listMembers(channel),
+      })),
+  );
+
+  server.registerTool(
+    'channel_member_set',
+    {
+      description: 'Owners only: makes a writer a member of a channel with these roles, replacing the roles it had.',
+      inputSchema: z.object({
+        channel: z.string(),
+        writer: z.string(),
+        roles: z
+          .array(z.string())
+          .describe('Role names, such as ["reviewer"]. An empty list leaves it a plain member.'),
+      }),
+      annotations: write,
+    },
+    async ({ channel, writer, roles }) => run(() => board.setMember(channel, writer, roles, me())),
+  );
+
+  server.registerTool(
+    'channel_stages_set',
+    {
+      description:
+        'Owners only: sets the stages a task posted in a channel goes through, in order. Tasks already posted keep theirs. An empty list means one step.',
+      inputSchema: z.object({
+        channel: z.string(),
+        stages: z.array(
+          z.object({
+            name: z.string().describe('One lowercase word, such as "implement" or "review".'),
+            role: z.string().optional().describe('Only members with this role take the task at this stage.'),
+            distinctFrom: z
+              .array(z.string())
+              .optional()
+              .describe('Earlier stages whose doers may not take this one, such as ["implement"].'),
+            evidence: z
+              .array(z.string())
+              .optional()
+              .describe('What must be handed in to finish this stage, by name, such as ["pr"].'),
+            sendBackTo: z.string().optional().describe('The earlier stage task_send_back returns the task to.'),
+          }),
+        ),
+        maxSendBacks: z
+          .number()
+          .int()
+          .min(0)
+          .max(100)
+          .optional()
+          .describe('How often a task may be sent back before it fails and waits on its poster (3 by default).'),
+      }),
+      annotations: write,
+    },
+    async ({ channel, stages, maxSendBacks }) => run(() => board.setStages(channel, stages, maxSendBacks, me())),
+  );
+
+  server.registerTool(
     'thread_create',
     {
       description: 'Posts a thread: a task for someone to take (the default) or a discussion.',
@@ -131,6 +226,7 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
         body: z.string().optional().describe('What the taker needs to know.'),
         task: z.boolean().optional().describe('False for a discussion that nobody takes.'),
         dependsOn: z.array(threadId).optional().describe('Tasks that must be completed before this one can be taken.'),
+        assignee: z.string().optional().describe('The one writer who may take it (its first stage, if it has stages).'),
       }),
       annotations: write,
     },
@@ -147,10 +243,12 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
           .enum(['open', 'claimed', 'completed', 'failed', 'cancelled', 'ready', 'waiting'])
           .optional()
           .describe('"ready": open with nothing to wait on. "waiting": a question is waiting for an answer.'),
+        takeable: z.boolean().optional().describe('Only tasks you may take now.'),
       }),
       annotations: read,
     },
-    async (filter) => run(() => board.listThreads(filter).map(present)),
+    async ({ channel, state, takeable }) =>
+      run(() => board.listThreads({ channel, state, takeableBy: takeable ? me() : undefined }).map(present)),
   );
 
   server.registerTool(
@@ -228,11 +326,30 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
   server.registerTool(
     'task_complete',
     {
-      description: 'Finishes a task you hold.',
-      inputSchema: z.object({ threadId, outcome: z.string().optional().describe('What came of it.') }),
+      description:
+        'Finishes a task you hold, or its stage: then the task goes back to the pool for the next stage. A stage may need evidence.',
+      inputSchema: z.object({
+        threadId,
+        outcome: z.string().optional().describe('What came of it.'),
+        evidence: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe('What the stage asks to be handed in, by name, such as {"pr": "https://…"}.'),
+      }),
       annotations: write,
     },
-    async ({ threadId, outcome }) => run(() => present(board.complete(threadId, me(), outcome))),
+    async ({ threadId, outcome, evidence }) => run(() => present(board.complete(threadId, me(), outcome, evidence))),
+  );
+
+  server.registerTool(
+    'task_send_back',
+    {
+      description:
+        "Sends a task you hold back to an earlier stage, such as a review that wants changes. Past the channel's limit it fails and waits on whoever posted it.",
+      inputSchema: z.object({ threadId, reason: z.string().describe('What needs to change.') }),
+      annotations: write,
+    },
+    async ({ threadId, reason }) => run(() => present(board.sendBack(threadId, me(), reason))),
   );
 
   server.registerTool(
@@ -269,10 +386,14 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
     'task_reopen',
     {
       description: 'Puts a failed or cancelled task you posted back in the pool (an owner may reopen any).',
-      inputSchema: z.object({ threadId, note: z.string().optional().describe('What to do differently.') }),
+      inputSchema: z.object({
+        threadId,
+        note: z.string().optional().describe('What to do differently.'),
+        stage: z.string().optional().describe('The stage to reopen it at; the one it stopped at by default.'),
+      }),
       annotations: write,
     },
-    async ({ threadId, note }) => run(() => present(board.reopen(threadId, me(), note))),
+    async ({ threadId, note, stage }) => run(() => present(board.reopen(threadId, me(), note, stage))),
   );
 
   server.registerTool(
@@ -329,7 +450,7 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
     {
       title: 'For you',
       description:
-        'Changes for one writer: mentions, questions on tasks they posted, answers and pings on tasks they hold, and their tasks ending. Only that writer or an owner may read it.',
+        'Changes for one writer: mentions, questions on tasks they posted, answers and pings on tasks they hold, work that became theirs to take or was sent back to them, and their tasks moving on or ending. Only that writer or an owner may read it.',
       mimeType: 'application/json',
     },
     async (uri, { name }) => {

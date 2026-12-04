@@ -86,10 +86,28 @@ describe('the HTTP endpoint', () => {
       ),
     );
     const { id } = JSON.parse(posted.content[0]?.text ?? '{}');
+    await fetch(request(callTool('channel_join', { channel: 'jarvish' }), { authorization: `Bearer ${agent}` }));
     await fetch(request(callTool('task_claim', { threadId: id }), { authorization: `Bearer ${agent}` }));
     const thread = board.getThread(id);
     expect(thread.createdBy).toBe('jarvis');
     expect(thread.task?.claimedBy).toBe('codex');
+  });
+
+  test("a channel's rules are an owner's to set", async () => {
+    const { board, fetch, owner, agent } = setup();
+    const stages = { channel: 'jarvish', stages: [{ name: 'implement' }, { name: 'review', role: 'reviewer' }] };
+    const refused = await result(
+      await fetch(request(callTool('channel_stages_set', stages), { authorization: `Bearer ${agent}` })),
+    );
+    expect(refused.isError).toBe(true);
+    await fetch(request(callTool('channel_stages_set', stages), { authorization: `Bearer ${owner}` }));
+    await fetch(
+      request(callTool('channel_member_set', { channel: 'jarvish', writer: 'codex', roles: ['reviewer'] }), {
+        authorization: `Bearer ${owner}`,
+      }),
+    );
+    expect(board.listChannels()[0]?.stages.map((stage) => stage.name)).toEqual(['implement', 'review']);
+    expect(board.listMembers('jarvish')).toMatchObject([{ writer: 'codex', roles: ['reviewer'] }]);
   });
 
   test('a refused step comes back as a tool error', async () => {
@@ -122,6 +140,7 @@ describe('resources', () => {
   test('an inbox opens to its writer and to owners only', async () => {
     const { board, fetch, owner, agent } = setup();
     const { id } = board.createThread({ channel: 'jarvish', title: 'Task' }, { name: 'jarvis', owner: true });
+    board.join('jarvish', { name: 'codex', owner: false });
     board.claim({ threadId: id }, { name: 'codex', owner: false });
     board.ask(id, { name: 'codex', owner: false }, 'Which?');
 
