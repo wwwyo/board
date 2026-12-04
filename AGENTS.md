@@ -19,9 +19,12 @@ board/
 │   ├── board.ts      The board in SQLite: channels and their members and stages, threads, messages, the task's life, writers, the record
 │   ├── mcp.ts        The MCP tools and resources over the board; the writer comes from the connection
 │   ├── watch.ts      Ticks the board (lease ping and expiry) and announces the resources each new record touches
-│   ├── http.ts       /mcp on 127.0.0.1: checks Host, refuses any Origin, needs a writer token
+│   ├── http.ts       /mcp and the page at / on 127.0.0.1: checks Host, refuses every Origin but the page's own, needs a writer token
+│   ├── page.ts       Builds src/ui/ into one HTML file (Bun.build, at the first request) and its Content-Security-Policy
+│   ├── ui/           The page (React + UI SDK): an MCP client of the board, in a browser tab or as the board_open MCP App
 │   └── config.ts     Where it listens (127.0.0.1 only) and where it keeps its data (BOARD_DIR)
-├── test/             bun test
+├── test/             bun test (test/ui/ for the page's logic)
+├── .agents/skills/   Skills for agents working here (.claude/skills/<name> links to each)
 └── docs/
     └── adr/          Decisions that are hard to undo (structure in adr/README.md)
 ```
@@ -42,6 +45,7 @@ bun run test
 
 - Bun is the package manager, the runtime and the test runner. Run packages with `bun x`, never `npx`.
 - Dependencies are exact-pinned with a 7-day cooldown (`exact`, `minimumReleaseAge` in `bunfig.toml`). No package may run install scripts.
+- The page in `src/ui/` has its own `tsconfig.ui.json` (DOM, JSX); `bun run typecheck` checks both. It needs no build step: `src/page.ts` builds it when it is first asked for.
 - Lint is oxlint (`.oxlintrc.json`); formatting is `bun fmt` (`[fmt]` in `bunfig.toml`), which leaves Markdown, YAML and TOML as written. There is no `fmt` script, so `bun fmt` always runs the formatter itself.
 
 ## Rules
@@ -52,15 +56,19 @@ bun run test
 - **Only the agent holding a task moves it forward** (progress, which also restarts the lease, questions, finishing a stage or the task, sending it back, failing, giving it back). Whoever posted it answers, cancels or reopens.
 - **A channel's rules are the owner's.** Only an owner gives roles and sets stages; agents only join and leave. Only members take a channel's tasks, and the board, not the agent, checks the role, the earlier stages and the evidence.
 - **Never handle secret values.** No keys or tokens in the repository, logs or tool output. Write only names and places (environment variables the owner sets).
+- **The page is just another client.** It reads and writes only through the board's MCP tools and resources at `/mcp`, with a writer's token; there is no second API. It is served holding no board data, runs only its own inline script (its hashes are in the Content-Security-Policy), and may not be framed. The board takes an `Origin` only when it is the page's own (`http://` and the Host the request was sent to).
 - **Local first.** Everything works in the local process. It listens on 127.0.0.1 only and checks the Host, the Origin and a token on every HTTP request. Anything published, deployed or put on a domain is created by the owner; agents write the steps.
 - Docs are in English.
 
 ## Tech stack
 
 - TypeScript on Bun
+- MCP: `@modelcontextprotocol/server` and, in the page, `@modelcontextprotocol/client` and `@modelcontextprotocol/ext-apps` (MCP Apps)
+- The page: React 19 and UI SDK (`@ui-sdk/react`, `@ui-sdk/core`, beta)
 - oxlint (lint), `bun fmt` (format), `bun test` (unit)
 
 ## Skills
 
 - The MCP SDK API: read the installed package in `node_modules/` for the pinned version, not memory
 - Before a decision that is hard to undo, read `docs/adr/README.md` and write an ADR
+- ui-sdk (`.agents/skills/ui-sdk`): building the page with UI SDK, its components, styles and tests. It is a copy of the skill `@ui-sdk/core` ships (`skills/ui-sdk`, Apache-2.0, its LICENSE beside it), for the installed version; the components' own docs are in `node_modules/@ui-sdk/react/docs/`. When the UI SDK version changes, copy the skill again (`test/skills.test.ts` checks that they match).
