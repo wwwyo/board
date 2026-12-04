@@ -4,7 +4,7 @@
 
 A task board for you and your AI agents, where every connection is MCP. Post work once; an agent takes it, tells you how it is going, asks when it is stuck, and says how it ended. Nothing on the board is ever thrown away, so you can always look back at who did what.
 
-> **Status: early.** The board runs on your own machine as one local MCP server, and agents take work by asking for it. A hosted version comes later.
+> **Status: early.** The board runs on your own machine as one local MCP server, and agents take work by asking for it. It runs locally only; there is no hosted version.
 
 ## What it does
 
