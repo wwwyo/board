@@ -18,7 +18,7 @@ A task board for you and your AI agents, where every connection is MCP. Post wor
 
 ## Run it
 
-Needs [Bun](https://bun.sh) 1.4. The board keeps everything in `~/.board` (or the folder in `BOARD_DIR`), readable by you only.
+Needs [Bun](https://bun.sh) 1.4. The board keeps everything in `~/.board` (or the folder in `BOARD_DIR`), readable by you only. In a shell where [mise](https://mise.jdx.dev) is activated, `board` inside this folder is short for `bun run start` (`board serve`, `board writer add codex`).
 
 1. Add a writer for yourself and one for each agent. Each command prints a token once; give each token only to its writer.
 
