@@ -1,6 +1,6 @@
 # board
 
-A task board for one person and their AI agents, served as an MCP server. People and agents post work to channels; an agent takes one task at a time under a lease, reports progress, asks when it is stuck and says how it ended. Every change is kept in one ordered record that is never trimmed. It runs first on the owner's own machine (one process, stdio or 127.0.0.1 HTTP); a hosted version comes later on the same record. How it works and where secrets go: [README.md](README.md).
+A task board for one person and their AI agents, served as an MCP server. People and agents post work to channels; an agent takes one task at a time under a lease, reports progress, asks when it is stuck and says how it ended. Every change is kept in one ordered record that is never trimmed. It runs only on the owner's own machine (one process, stdio or 127.0.0.1 HTTP); there is no hosted version. How it works and where secrets go: [README.md](README.md).
 
 ## Story
 
