@@ -5,16 +5,24 @@
   "scripts": {
     "start": "bun src/main.ts",
     "lint": "oxlint",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.ui.json",
     "test": "bun test"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
     "oxlint": "1.95.0",
     "typescript": "7.0.2"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/ext-apps": "2.0.4",
     "@modelcontextprotocol/server": "2.4.0",
+    "@ui-sdk/core": "0.1.0-beta.18",
+    "@ui-sdk/react": "0.1.0-beta.18",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "zod": "4.6.7"
   }
 }

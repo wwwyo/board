@@ -2,6 +2,7 @@
  * The board as an MCP server: one tool per thing a writer can do. Who is calling comes from the connection
  * (its token), never from an argument, and is looked up again on every call, so a removed writer stops at once.
  */
+import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
@@ -16,6 +17,7 @@ import {
   type ThreadView,
   type Writer,
 } from './board.ts';
+import { loadPage } from './page.ts';
 
 export const SERVER_NAME = 'board';
 export const SERVER_VERSION = '0.1.0';
@@ -84,6 +86,8 @@ export function resourcesFor(record: BoardRecord): string[] {
 }
 
 const RECORD_URI = 'board://record';
+/** The board's page, for chats that show MCP Apps. */
+export const PAGE_URI = 'ui://board/board.html';
 const LATEST = 50;
 
 export function createServer(board: Board, lookup: WriterLookup): McpServer {
@@ -481,6 +485,36 @@ export function createServer(board: Board, lookup: WriterLookup): McpServer {
     { title: 'A thread', description: 'Changes on one thread.', mimeType: 'application/json' },
     async (uri, { id }) => latest(uri, { threadId: String(id) }),
   );
+
+  // The page: channels, threads and their tasks, and the record. It reads them with the tools above, as the writer
+  // whose connection opened it.
+  registerAppTool(
+    server,
+    'board_open',
+    {
+      description:
+        'Shows the board to the person: channels, threads and where each task stands, and the record of every change. Use it when they ask to see the board; it changes nothing.',
+      inputSchema: z.object({}),
+      annotations: read,
+      _meta: { ui: { resourceUri: PAGE_URI } },
+    },
+    async () =>
+      run(() => {
+        const threads = board.listThreads({});
+        const count = (state: string) => threads.filter((thread) => thread.task?.state === state).length;
+        return {
+          writer: me().name,
+          channels: board.listChannels().length,
+          open: count('open'),
+          held: count('claimed'),
+          waiting: threads.filter((thread) => thread.task?.question).length,
+        };
+      }),
+  );
+  registerAppResource(server, 'board', PAGE_URI, { description: 'The board, as a page.' }, async () => {
+    me();
+    return { contents: [{ uri: PAGE_URI, mimeType: RESOURCE_MIME_TYPE, text: (await loadPage()).html }] };
+  });
 
   function inbox() {
     const writer = lookup();

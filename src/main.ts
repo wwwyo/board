@@ -58,7 +58,9 @@ function main(args: string[]): void {
     const http = createHttp(board);
     watchBoard(board, http.announce);
     Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: http.fetch });
-    console.error(`board: listening on http://${host}:${port}${MCP_PATH}`);
+    console.error(
+      `board: listening on http://${host}:${port}${MCP_PATH}; the board's page is at http://${host}:${port}/`,
+    );
     return;
   }
 

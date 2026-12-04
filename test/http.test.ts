@@ -64,18 +64,33 @@ describe('the HTTP endpoint', () => {
     expect(response.status).toBe(403);
   });
 
-  test('refuses any request from a web page', async () => {
+  test('refuses a request from any web page but its own', async () => {
     const { fetch, owner } = setup();
-    const headers = { authorization: `Bearer ${owner}`, origin: 'http://127.0.0.1:8792' };
-    expect((await fetch(request(callTool('whoami', {}), headers))).status).toBe(403);
+    for (const origin of ['http://evil.test', 'http://127.0.0.1:3000', 'http://localhost:8792', 'null']) {
+      const headers = { authorization: `Bearer ${owner}`, origin };
+      expect((await fetch(request(callTool('whoami', {}), headers))).status).toBe(403);
+    }
   });
 
-  test('answers only at /mcp', async () => {
+  test('answers its own page, which still needs a token', async () => {
     const { fetch, owner } = setup();
-    const response = await fetch(
+    const origin = 'http://127.0.0.1:8792';
+    expect((await fetch(request(callTool('whoami', {}), { origin }))).status).toBe(401);
+    const response = await fetch(request(callTool('whoami', {}), { authorization: `Bearer ${owner}`, origin }));
+    expect(response.status).toBe(200);
+    expect(JSON.parse((await result(response)).content[0]?.text ?? '{}').name).toBe('jarvis');
+  });
+
+  test('answers only at /mcp and its page', async () => {
+    const { fetch, owner } = setup();
+    const elsewhere = await fetch(
+      request(callTool('whoami', {}), { authorization: `Bearer ${owner}` }, 'http://127.0.0.1:8792/api'),
+    );
+    expect(elsewhere.status).toBe(404);
+    const posted = await fetch(
       request(callTool('whoami', {}), { authorization: `Bearer ${owner}` }, 'http://127.0.0.1:8792/'),
     );
-    expect(response.status).toBe(404);
+    expect(posted.status).toBe(405);
   });
 
   test('the token, not an argument, says who wrote', async () => {
@@ -157,5 +172,66 @@ describe('resources', () => {
     ]);
     expect((await read('board://inbox/jarvis', agent)).error).toBeDefined();
     expect((await read('board://inbox/codex', owner)).result).toBeDefined();
+  });
+
+  describe('the page', () => {
+    const page = (headers: Record<string, string> = {}) =>
+      new Request('http://127.0.0.1:8792/', { headers: { host: '127.0.0.1:8792', ...headers } });
+
+    test('is served without a token and holds no board data', async () => {
+      const { board, fetch } = setup();
+      board.createThread({ channel: 'jarvish', title: 'Secret plans' }, { name: 'jarvis', owner: true });
+      const response = await fetch(page());
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8');
+      const html = await response.text();
+      expect(html).toContain('<div id="root">');
+      expect(html).not.toContain('Secret plans');
+    }, 20_000);
+
+    test('runs only its own script, talks only to this board, and stays out of other pages', async () => {
+      const { fetch } = setup();
+      const response = await fetch(page());
+      const policy = response.headers.get('content-security-policy') ?? '';
+      expect(policy).toContain("default-src 'none'");
+      expect(policy).toContain("connect-src 'self'");
+      expect(policy).toContain("frame-ancestors 'none'");
+      const scripts = [...(await response.text()).matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)];
+      expect(scripts.length).toBe(1);
+      const hash = new Bun.CryptoHasher('sha256').update(scripts[0]?.[1] ?? '').digest('base64');
+      expect(policy).toContain(`'sha256-${hash}'`);
+    }, 20_000);
+
+    test('is refused to another host name or a web page', async () => {
+      const { fetch } = setup();
+      expect((await fetch(page({ host: 'evil.test' }))).status).toBe(403);
+      expect((await fetch(page({ origin: 'http://evil.test' }))).status).toBe(403);
+    });
+
+    test('opens in a chat that shows MCP Apps, for a writer only', async () => {
+      const { fetch, owner } = setup();
+      const ask = (method: string, params: unknown = {}) =>
+        fetch(request({ jsonrpc: '2.0', id: 1, method, params }, { authorization: `Bearer ${owner}` })).then(
+          async (response) => {
+            const text = await response.text();
+            return JSON.parse(
+              text.startsWith('{') ? text : (text.split('\n').find((l) => l.startsWith('data: ')) ?? '').slice(6),
+            );
+          },
+        );
+      const tools = (await ask('tools/list')).result.tools as {
+        name: string;
+        _meta?: { ui?: { resourceUri?: string } };
+      }[];
+      const open = tools.find((tool) => tool.name === 'board_open');
+      expect(open?._meta?.ui?.resourceUri).toBe('ui://board/board.html');
+      const page = (await ask('resources/read', { uri: 'ui://board/board.html' })).result.contents[0];
+      expect(page.mimeType).toBe('text/html;profile=mcp-app');
+      expect(page.text).toContain('<div id="root">');
+      const summary = JSON.parse(
+        (await ask('tools/call', { name: 'board_open', arguments: {} })).result.content[0].text,
+      );
+      expect(summary).toEqual({ writer: 'jarvis', channels: 0, open: 0, held: 0, waiting: 0 });
+    }, 20_000);
   });
 });
