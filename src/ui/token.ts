@@ -53,7 +53,11 @@ function remove(store: Storage | undefined): void {
 /** The token the page was last opened with, if it still keeps one. */
 export function rememberedToken(stores: Stores): string | null {
   const kept = get(stores.local);
-  if (kept) return kept;
+  if (kept) {
+    // A copy an earlier page left for this tab would otherwise come back after a sign-out elsewhere.
+    remove(stores.session);
+    return kept;
+  }
   const fromTab = get(stores.session);
   if (fromTab && set(stores.local, fromTab)) remove(stores.session);
   return fromTab;

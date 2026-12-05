@@ -4,7 +4,7 @@ import './style.css';
 import { Button } from '@ui-sdk/react/button';
 import { Field, FieldDescription, FieldError, FieldLabel } from '@ui-sdk/react/field';
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from '@ui-sdk/react/password-input';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import { Board } from './app.tsx';
@@ -22,10 +22,17 @@ function Page() {
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  // Which attempt to open the board is current. Signing out or dropping a token moves it on, so an attempt or a
+  // connection from before can no longer remember a token, install itself or sign the page out.
+  const attempt = useRef(0);
 
+  /** Forgets the token and anything still opening with it; the page goes back to the token field. */
   const signOut = () => {
+    attempt.current += 1;
     forgetToken(stores);
     setConnection(null);
+    setWaiting(false);
+    setBusy(false);
   };
 
   /** Back to the token field, with the remembered token gone, once the board stops taking it. */
@@ -35,12 +42,12 @@ function Page() {
   };
 
   /** The connection, watched: a refused token anywhere on the page signs it out. */
-  const watched = (inner: Connection): Connection => {
+  const watched = (inner: Connection, mine: number): Connection => {
     const guard = async <T,>(work: () => Promise<T>): Promise<T> => {
       try {
         return await work();
       } catch (error) {
-        if (error instanceof TokenRefused) refused();
+        if (error instanceof TokenRefused && mine === attempt.current) refused();
         throw error;
       }
     };
@@ -52,15 +59,18 @@ function Page() {
   };
 
   const open = async (token: string, remembered: boolean) => {
+    const mine = ++attempt.current;
     setBusy(true);
     try {
       const next = await connectToBoard(token);
       await next.call('whoami');
+      if (mine !== attempt.current) return;
       rememberToken(stores, token);
       setProblem(null);
       setWaiting(false);
-      setConnection(watched(next));
+      setConnection(watched(next, mine));
     } catch (error) {
+      if (mine !== attempt.current) return;
       if (error instanceof TokenRefused) {
         forgetToken(stores);
         setWaiting(false);
@@ -76,7 +86,7 @@ function Page() {
         setProblem('The board did not answer. Is it running?');
       }
     } finally {
-      setBusy(false);
+      if (mine === attempt.current) setBusy(false);
     }
   };
 
@@ -94,7 +104,7 @@ function Page() {
     }
     // Signing out in one tab signs out the others.
     const onStorage = (event: StorageEvent) => {
-      if (tokenForgotten(event)) setConnection(null);
+      if (tokenForgotten(event)) signOut();
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -124,13 +134,7 @@ function Page() {
     return (
       <main className="sign-in">
         <p className="empty">Waiting for the board to answer…</p>
-        <Button
-          className="quiet"
-          onClick={() => {
-            forgetToken(stores);
-            setWaiting(false);
-          }}
-        >
+        <Button className="quiet" onClick={signOut}>
           Use another token
         </Button>
       </main>

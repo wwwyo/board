@@ -67,6 +67,16 @@ describe('the remembered token', () => {
     expect(both.session?.getItem('board.token')).toBeNull();
   });
 
+  test('a leftover copy for the tab goes once the browser keeps one, so a sign-out elsewhere is final', () => {
+    const local = new MemoryStorage();
+    const tab = stores(local);
+    tab.session?.setItem('board.token', 'old');
+    local.setItem('board.token', 'tok');
+    expect(rememberedToken(tab)).toBe('tok');
+    local.removeItem('board.token');
+    expect(rememberedToken(tab)).toBeNull();
+  });
+
   test('lasts as long as the tab when the browser refuses to keep it', () => {
     const both = stores(new RefusingStorage());
     rememberToken(both, 'tok');
