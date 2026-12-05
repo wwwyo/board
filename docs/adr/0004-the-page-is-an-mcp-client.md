@@ -1,5 +1,7 @@
 # 0004. The board's page is an MCP client of the board
 
+The token's place ("The token stays in the tab") is superseded by [0005](0005-the-page-remembers-its-token.md).
+
 ## Context
 
 The person wanted to see the board, not only read it through an agent: the channels, where each task stands and the record. A page needs data, and the usual way is an HTTP API beside `/mcp`. That would be a second way in, with its own checks to keep in step with the tools'. Chats that show MCP Apps can also show a tool's page in the conversation, which a separate web app could not.

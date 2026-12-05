@@ -52,16 +52,39 @@ export async function connectToHost(): Promise<Connection> {
   };
 }
 
-/** Connects to the board this page was served from, as the writer whose token this is. */
+/** The board refused the token (it is wrong, or its writer was removed), so the page must ask for another. */
+export class TokenRefused extends Error {
+  constructor() {
+    super('The board no longer takes this token.');
+  }
+}
+
+/**
+ * Connects to the board this page was served from, as the writer whose token this is. Every call that the board
+ * answers with 401 throws TokenRefused; anything else (the board not running, say) throws as it did.
+ */
 export async function connectToBoard(token: string): Promise<Connection> {
+  let refused = false;
   const client = new Client(INFO);
   const transport = new StreamableHTTPClientTransport(new URL('/mcp', window.location.origin), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    fetch: async (input, init) => {
+      const response = await fetch(input, init);
+      if (response.status === 401) refused = true;
+      return response;
+    },
   });
-  await client.connect(transport);
+  const checked = async <T>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } catch (error) {
+      throw refused ? new TokenRefused() : error;
+    }
+  };
+  await checked(() => client.connect(transport));
   return {
-    call: async (name, args = {}) => fromTool(await client.callTool({ name, arguments: args })),
-    read: async (uri) => fromResource(await client.readResource({ uri })),
+    call: (name, args = {}) => checked(async () => fromTool(await client.callTool({ name, arguments: args }))),
+    read: (uri) => checked(async () => fromResource(await client.readResource({ uri }))),
     pollMs: 2_000,
   };
 }
