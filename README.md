@@ -39,7 +39,7 @@ Needs [Bun](https://bun.sh) 1.4. The board keeps everything in `~/.board` (or th
 
 ## See the board
 
-With the board running, open `http://127.0.0.1:8792/` and paste your writer token. The page shows what that writer may see and follows the record as it grows. It has nothing of the board in it until a token opens it: it reads everything through the board's own MCP tools at `/mcp`, like any other client, and keeps the token in that browser tab only, until you sign out or close the tab. No other web page may talk to the board.
+With the board running, open `http://127.0.0.1:8792/` and paste your writer token. The page shows what that writer may see and follows the record as it grows. It has nothing of the board in it until a token opens it: it reads everything through the board's own MCP tools at `/mcp`, like any other client, and remembers the token in that browser, so it opens again without asking after you close and reopen the browser. The token is kept in the localStorage of `http://127.0.0.1:8792`, which pages on other ports or sites cannot read; it is gone when you sign out, or when the board stops taking it (`writer remove`) and the page asks for a new one. Sign out before letting another program listen on the board's port. No other web page may talk to the board.
 
 In a chat that shows MCP Apps, ask for the board: the `board_open` tool shows the same page in the chat, connected as the writer that chat uses. The page only shows the board for now; answering and cancelling stay with your MCP clients.
 
