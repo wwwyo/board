@@ -25,8 +25,7 @@ board/
 │   └── config.ts     Where it listens (127.0.0.1 only) and where it keeps its data (BOARD_DIR)
 ├── test/             bun test (test/ui/ for the page's logic)
 ├── .agents/skills/   Skills for agents working here (.claude/skills/<name> links to each)
-└── docs/
-    └── adr/          Decisions that are hard to undo (structure in adr/README.md)
+└── docs/             README.ja.md (the README in Japanese)
 ```
 
 ## Setup
@@ -51,6 +50,7 @@ bun run test
 ## Rules
 
 - **Know only this repository.** Docs describe what the board is and how to run it. Do not describe or link to other repositories, the clients that use it, or business matters; those may point here, never the other way.
+- **No tool blocks.** No tool waits for work or an answer. A client that wants to wait subscribes to a resource and reads on from its cursor when it changes.
 - **Keep the record.** Every change is appended to one ordered record and nothing is deleted or trimmed. Cursors are positions in that record, so a client that reconnects reads on from where it stopped.
 - **Who wrote it comes from the connection, not from the caller's word.** Each writer has its own token; the board keeps names and places, never token values.
 - **Only the agent holding a task moves it forward** (progress, which also restarts the lease, questions, finishing a stage or the task, sending it back, failing, giving it back). Whoever posted it answers, cancels or reopens.
@@ -70,5 +70,4 @@ bun run test
 ## Skills
 
 - The MCP SDK API: read the installed package in `node_modules/` for the pinned version, not memory
-- Before a decision that is hard to undo, read `docs/adr/README.md` and write an ADR
 - ui-sdk (`.agents/skills/ui-sdk`): building the page with UI SDK, its components, styles and tests. It is a copy of the skill `@ui-sdk/core` ships (`skills/ui-sdk`, Apache-2.0, its LICENSE beside it), for the installed version; the components' own docs are in `node_modules/@ui-sdk/react/docs/`. When the UI SDK version changes, copy the skill again (`test/skills.test.ts` checks that they match).
